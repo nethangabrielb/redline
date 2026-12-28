@@ -15,6 +15,10 @@
 *Install once (1.59 MB MSI, no admin required), launch a game, press **Alt+F** for one readable real Present FPS number.*  
 *Inspect frame-time spikes with aligned 1 Hz sensors, record **Alt+B** benchmarks with exact 1% / 0.1% lows, and compare runs side by side — without RTSS, Afterburner, game hooking, custom kernel drivers, or cloud accounts.*
 
+[![Redline showcase film: click to watch with sound](video/preview.gif)](video/redline-showcase.mp4)
+
+**[Watch the 54-second film with sound](video/redline-showcase.mp4)** · [Where every figure comes from](video/README.md)
+
 </div>
 
 ---

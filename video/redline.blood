@@ -1,0 +1,889 @@
+/// Redline. One red line: a frame-time trace, a heartbeat, a name.
+/// Stage coordinates: 960 x 540 points at 120 BPM. Every figure is sourced in video/README.md.
+namespace bloodshot.redline
+
+priv const RED: ui.Color = ui.Color.srgb(226u8, 28u8, 40u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 74u8, 62u8, 1.0)
+priv const PALE: ui.Color = ui.Color.srgb(255u8, 218u8, 208u8, 1.0)
+priv const INK: ui.Color = ui.Color.srgb(20u8, 3u8, 6u8, 1.0)
+priv const WINE: ui.Color = ui.Color.srgb(94u8, 14u8, 24u8, 1.0)
+priv const ASH: ui.Color = ui.Color.srgb(186u8, 144u8, 141u8, 1.0)
+priv const SERIF: u8 = 16u8
+priv const MONO: u8 = 17u8
+priv const MONO_EM: f32 = 0.5498
+priv const END_S: u64 = 54
+
+// Display lines, shaped once. The order matches the W_* indices.
+priv const WORDS: [str; 27] = [
+    "EVERY FRAME", "LEAVES A MARK.", "STUTTER.", "SO YOU INSTALL", "A MONITOR."
+    "FILES", "REDLINE", "43×", "SMALLER", "16×"
+    "LESS RAM", "FLATLINE.", "ms", "AND IT'S RUNNING.", "ZERO"
+    "INJECTION", "DRIVERS", "CLOUD", "SEE IT.", "FIND IT."
+    "PROVE IT.", "WRITTEN IN BLOOD.", "MB", "0123456789,.", "+", "Alt", "F"
+]
+priv const W_EVERY: u64 = 0
+priv const W_LEAVES: u64 = 1
+priv const W_STUTTER: u64 = 2
+priv const W_SO: u64 = 3
+priv const W_MONITOR: u64 = 4
+priv const W_FILES: u64 = 5
+priv const W_REDLINE: u64 = 6
+priv const W_43: u64 = 7
+priv const W_SMALLER: u64 = 8
+priv const W_16: u64 = 9
+priv const W_LESS: u64 = 10
+priv const W_FLAT: u64 = 11
+priv const W_MS: u64 = 12
+priv const W_FOUR: u64 = 13
+priv const W_ZERO: u64 = 14
+priv const W_INJ: u64 = 15
+priv const W_SEE: u64 = 18
+priv const W_FIND: u64 = 19
+priv const W_PROVE: u64 = 20
+priv const W_WRITTEN: u64 = 21
+priv const W_MB: u64 = 22
+priv const W_DIGITS: u64 = 23
+priv const W_PLUS: u64 = 24
+priv const W_ALT: u64 = 25
+priv const W_F: u64 = 26
+
+priv const CODE: [str; 9] = [
+    "priv fn stats_spike(c: StatsCore, dt: u64) -> bool {"
+    "    if c.streak < 9 || dt <= 8000 { return false }"
+    "    let limit = std.num.min(dt / 2, dt - 8000)"
+    "    let hits = 0u64"
+    "    for prior in c.baseline {"
+    "        if prior <= limit { hits += 1 }"
+    "    }"
+    "    hits >= 5"
+    "}"
+]
+
+pub struct Film {
+    priv words: Vec<bloodshot.DisplayLine>
+    priv slab: bloodshot.MeshId
+    priv tower_a: bloodshot.MeshId
+    priv tower_b: bloodshot.MeshId
+    priv floor: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+}
+
+// ── Small drawing vocabulary ─────────────────────────────────────────────────────────────
+
+priv fn clamp01(x: f32) -> f32 { ui.clamp01(x) }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+priv fn out(u: f32) -> f32 { let k = 1.0 - clamp01(u); 1.0 - k * k * k * k }
+priv fn inout(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 8.0 * x * x * x * x } else { let k = 1.0 - x; 1.0 - 8.0 * k * k * k * k }
+}
+priv fn kick(t: f32, rate: f32) -> f32 { if t < 0.0 { 0.0 } else { std.f32.exp(-t * rate) } }
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+priv fn noise(i: u64) -> f32 {
+    let s = std.f32.sin(i.to_f32() * 12.9898 + 4.1) * 43758.547
+    s - std.f32.floor(s)
+}
+
+priv fn rect(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, c: ui.Color, a: f32) {
+    st.fill_quad_gradient(pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h), c, c, c, c, a)
+}
+
+priv fn seg(mut st: bloodshot.Stage, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: ui.Color, a: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.0001 { return }
+    // Overrun each end by a third of the width so a polyline has no notches at its joints.
+    let ex = dx / len * w * 0.3
+    let ey = dy / len * w * 0.3
+    let nx = -dy / len * w * 0.5
+    let ny = dx / len * w * 0.5
+    st.fill_quad_gradient(pt(x0 - ex + nx, y0 - ey + ny), pt(x1 + ex + nx, y1 + ey + ny),
+        pt(x1 + ex - nx, y1 + ey - ny), pt(x0 - ex - nx, y0 - ey - ny), c, c, c, c, a)
+}
+
+priv fn cap(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, s: str,
+            x: f32, y: f32, size: f32, align: f32, ink: ui.Color, a: f32) {
+    if a <= 0.01 { return }
+    let w = s.len.to_f32() * MONO_EM * size
+    let c = ui.Color { a: clamp01(a), ..ink }
+    bloodshot.draw_text_spec(mut v, mut st, key, s, bloodshot.TextSpec { x: x - w * align, y, size_pt: size, face: MONO, ink: c })
+}
+
+/// One word fitted to `width`, rising letter by letter from `since` seconds ago.
+priv fn word(r: Film, mut st: bloodshot.Stage, k: u64, x: f32, y: f32, width: f32, align: f32, ink: ui.Color, since: f32) {
+    if since <= 0.0 { return }
+    let l = r.words[k]
+    let scale = width / l.width_pt
+    let em = l.face.size_pt * scale
+    let m = bloodshot.MaskedRise { since_s: since, gap_s: 0.014, response_s: 0.30, travel_em: 0.55, lean: 0.10 }
+    l.draw_with(mut st, bloodshot.DisplaySpot { x, y, align, scale, ink }) { i, n => m.pose(i, n, em) }
+}
+
+/// One word at rest: it lands whole, on the beat.
+priv fn stamp(r: Film, mut st: bloodshot.Stage, k: u64, x: f32, y: f32, width: f32, align: f32, ink: ui.Color, a: f32) {
+    let l = r.words[k]
+    l.draw(mut st, bloodshot.DisplaySpot { x, y, align, scale: width / l.width_pt, ink, alpha: a })
+}
+
+/// A figure in equal-width cells, so a running count never shifts. Returns its width.
+priv fn figure(r: Film, mut st: bloodshot.Stage, s: str, x: f32, y: f32, cap_h: f32, ink: ui.Color, a: f32) -> f32 {
+    let l = r.words[W_DIGITS]
+    let scale = cap_h / l.cap_pt
+    let cell = (l.cluster_mid_x(1) - l.cluster_mid_x(0)) * scale
+    let at = x
+    for i in 0..s.len {
+        let b = s.byte(i)
+        let k: u64 = if b == ',' { 10 } else if b == '.' { 11 } else { (b - '0').to_u64() }
+        let w = if k > 9 { cell * 0.52 } else { cell }
+        l.draw_glyph(mut st, k, bloodshot.DisplaySpot { x: at + w * 0.5, y, scale, ink, alpha: a }, bloodshot.GlyphPose.identity())
+        at += w
+    }
+    at - x
+}
+
+/// Opens the layer a scene lives in: it lands hard at `hit`, then drifts forward until the cut.
+priv fn open_shot(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, since: f32, punch: f32, drift: f32) {
+    let s = 1.0 + punch * kick(since, 13.0) + drift * std.num.max<f32>(since, 0.0)
+    let shake = punch * 26.0 * kick(since, 8.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: 480.0, anchor_y: 270.0, sx: s, sy: s
+        tx: shake * std.f32.sin(since * 83.0), ty: shake * std.f32.cos(since * 71.0)
+        blur_px: 9.0 * punch * kick(since, 22.0)
+    })
+}
+
+priv fn water(mut st: bloodshot.Stage, t: f32, x: f32, y: f32, a: f32, b: f32, boost: f32) {
+    let w = bloodshot.gpu.InkWater.new().with_drop(x, y).boosted(boost, 1.5)
+        .with_pulse(0, bloodshot.gpu.InkPulse.fired(x, y, a, t, 1.0))
+        .with_pulse(1, bloodshot.gpu.InkPulse.fired(x, y, b, t, 1.0))
+    st.ink_water(st.canvas, w, t)
+}
+
+priv fn grade_dark(mut st: bloodshot.Stage, flare: f32) {
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        bloom_threshold: 0.46, bloom_radius_px: 46.0, bloom_intensity: 0.42 + 0.5 * flare
+        halation_intensity: 0.42 + 0.4 * flare, ca_px: 0.8 + 1.4 * flare, vignette: 0.30, grain: 0.020
+        ambient_rgb: ui.Color.srgb(30u8, 4u8, 8u8, 1.0), ambient_strength: 0.8, ambient_radius: 0.9
+    })
+}
+
+priv fn grade_card(mut st: bloodshot.Stage) {
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade { vignette: 0.16, grain: 0.022, ca_px: 0.6, print_tooth: 0.5 })
+}
+
+// ── The line ─────────────────────────────────────────────────────────────────────────────
+
+/// A heartbeat centred on `x0`: small dip, tall sharp peak, undershoot.
+priv fn beat_shape(x: f32, x0: f32, h: f32) -> f32 {
+    let d = (x - x0) / 9.0
+    let tri = std.num.max<f32>(0.0, 1.0 - d.abs())
+    let under = std.num.max<f32>(0.0, 1.0 - (d - 1.7).abs())
+    h * (tri - 0.34 * under)
+}
+
+priv fn head(mut st: bloodshot.Stage, x: f32, y: f32, r: f32) {
+    let n = 14u64
+    for i in 0..n {
+        let a0 = i.to_f32() * 6.2831853 / n.to_f32()
+        let a1 = (i + 1).to_f32() * 6.2831853 / n.to_f32()
+        st.tri(ui.engine.tri_solid(x, y, x + r * std.f32.cos(a0), y + r * std.f32.sin(a0),
+            x + r * std.f32.cos(a1), y + r * std.f32.sin(a1), PALE, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+}
+
+/// The trace from the left edge to `x_end`, with resting beats every 116.5 pt and one spike.
+priv fn trace(mut st: bloodshot.Stage, x_end: f32, base: f32, beats: f32, spike_x: f32, spike: f32) {
+    let step = 3.0
+    let x: f32 = -12.0
+    let y = base
+    while x < x_end {
+        let nx = std.num.min<f32>(x + step, x_end)
+        let ny = base
+        for k in 0..9 {
+            let x0 = k.to_f32() * 116.5 + 40.0
+            if (x0 - spike_x).abs() > 60.0 { ny -= beat_shape(nx, x0, beats) }
+        }
+        ny -= beat_shape(nx, spike_x, spike)
+        let hot = clamp01((base - ny) / 120.0)
+        seg(mut st, x, y, nx, ny, 2.2 + hot * 1.4, bloodshot.mix_color(RED, HOT, 0.4 + 0.6 * hot), 1.0)
+        x = nx
+        y = ny
+    }
+    head(mut st, x_end, y, 4.0)
+}
+
+priv fn s_mark(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let hit = t - 3.0
+    water(mut st, t, 700.0, 380.0, 3.0, 9.0, 2.2)
+    open_shot(mut st, v, if t < 3.0 { t + 9.0 } else { hit }, 0.16, 0.0)
+    let x_end = if t < 3.0 { 740.0 * t / 3.0 } else { 740.0 + 380.0 * (t - 3.0) }
+    let grow = if t < 2.96 { 0.0 } else { bloodshot.type_spring(t - 2.96, 0.16, 0.6) }
+    trace(mut st, std.num.min<f32>(x_end, 985.0), 390.0, 20.0, 740.0, 330.0 * grow)
+    if t < 3.0 {
+        word(r, mut st, W_EVERY, 60.0, 172.0, 400.0, 0.0, PALE, t - 0.45)
+        word(r, mut st, W_LEAVES, 60.0, 254.0, 400.0, 0.0, HOT, t - 1.45)
+    } else if t < 4.0 {
+        stamp(r, mut st, W_STUTTER, 60.0, 270.0, 590.0, 0.0, HOT, 1.0)
+    } else {
+        word(r, mut st, W_SO, 60.0, 172.0, 440.0, 0.0, PALE, t - 4.0)
+        word(r, mut st, W_MONITOR, 60.0, 268.0, 440.0, 0.0, PALE, t - 4.5)
+    }
+    st.layer_end(v)
+    grade_dark(mut st, kick(hit, 7.0))
+}
+
+priv fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let hi = n / 1000
+    let lo = n % 1000
+    if lo < 10 { "$hi,00$lo" } else if lo < 100 { "$hi,0$lo" } else { "$hi,$lo" }
+}
+
+priv fn s_files(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 6.0
+    let fill = inout(u / 1.35)
+    let crush = inout((u - 1.55) / 0.42)
+    water(mut st, t, 480.0, 318.0, 6.0, 7.9, 1.8)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: 480.0, anchor_y: 318.0, sx: 1.0 + 0.10 * crush, sy: std.num.max<f32>(1.0 - crush, 0.004)
+        tx: 3.0 * fill * std.f32.sin(u * 90.0) * (1.0 - crush)
+    })
+    // 106 columns x 44 rows, one dot per file, filled top to bottom.
+    st.image_clipped(4u32, ui.Rect.new(56.0, 142.0, 848.0, 352.0), ui.Rect.new(56.0, 142.0, 848.0, std.num.max<f32>(352.0 * fill, 1.0)), 0.85, false)
+    let n = (4612.0 * fill).to_u64()
+    let w = figure(r, mut st, grouped(n), 56.0, 112.0, 62.0, PALE, 1.0)
+    stamp(r, mut st, W_FILES, 56.0 + w + 18.0, 112.0, 176.0, 0.0, PALE, 1.0)
+    cap(mut st, mut v, "a", "MSI Afterburner + RTSS", 904.0, 66.0, 15.0, 1.0, PALE, 1.0 - crush * 8.0)
+    cap(mut st, mut v, "b", "123 MB installed.", 904.0, 90.0, 15.0, 1.0, ASH, clamp01((u - 0.3) * 6.0) - crush * 8.0)
+    st.layer_end(v)
+    if crush > 0.5 { rect(mut st, 0.0, 316.9, 960.0, 2.2, HOT, (crush - 0.5) * 2.0) }
+    grade_dark(mut st, crush * 0.6)
+}
+
+priv fn title(r: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, since: f32, y: f32, width: f32, beat: f32) {
+    let l = r.words[W_REDLINE]
+    let scale = width / l.width_pt
+    let ink = bloodshot.mix_color(RED, HOT, 0.55 + 0.45 * kick(since, 3.0))
+    let at = bloodshot.DisplaySpot { x: 480.0, y, align: 0.5, scale, ink, top_ink: .Some(HOT), seat_sole: true }
+    let m = bloodshot.MirrorReflect { gap_pt: 9.0, opacity: 0.42, squash_y: 0.86, blur_px: 3.0, ripple_x_px: 15.0, ripple_y_px: 5.0, ripple_time_s: since * 3.0 }
+    m.draw(mut st, v, l, at)
+    open_shot(mut st, v, since, 0.30, 0.0)
+    l.draw(mut st, at)
+    // The line is the waterline: flat, then one beat travelling through it.
+    let reach = out(since / 0.5) * 500.0
+    let px: f32 = 480.0 - reach
+    let py = y + 9.0
+    let x = px
+    while x < 480.0 + reach {
+        let nx = x + 4.0
+        let ny = y + 9.0 - beat_shape(nx, beat, 46.0)
+        seg(mut st, px, py, nx, ny, 2.2, HOT, 1.0)
+        px = nx
+        py = ny
+        x = nx
+    }
+    st.layer_end(v)
+}
+
+priv fn s_title(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 8.0
+    water(mut st, t, 480.0, 318.0, 8.0, 10.0, 3.0)
+    title(r, mut st, v, u, 309.0, 800.0, if u < 1.9 { -200.0 } else { (u - 1.9) * 760.0 })
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    cap(mut st, mut v, "a", "A gaming performance monitor for Windows 11.", 480.0, 480.0, 17.0, 0.5, PALE, (u - 1.0) * 4.0)
+    cap(mut st, mut v, "b", "Written in Blood.", 480.0, 505.0, 17.0, 0.5, HOT, (u - 2.0) * 4.0)
+    st.layer_end(v)
+    grade_dark(mut st, kick(u, 4.0))
+}
+
+// ── Install size, path traced. Heights are linear: 1 MB = 0.02 units. ────────────────────
+
+priv const MB_UNIT: f32 = 0.02
+priv const MB_RED: f32 = 2.89
+priv const MB_AB: f32 = 123.28
+priv const MB_NV: f32 = 608.98
+priv const X_AB: f32 = 3.3
+priv const X_NV: f32 = 6.6
+
+/// A tower of slabs, each one Redline thick; the last is cut to the exact total.
+priv fn stack(mb: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let total = mb * MB_UNIT
+    let unit = MB_RED * MB_UNIT
+    let y: f32 = 0.0
+    while y < total - 0.002 {
+        let top = std.num.min<f32>(y + unit * 0.86, total)
+        m.push_beveled_aabb(bloodshot.v3(-0.5, y, -0.5), bloodshot.v3(0.5, top, 0.5), 0.004, 1)
+        y += unit
+    }
+    m
+}
+
+priv fn ground() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(bloodshot.v3(-90.0, -1.0, -60.0), bloodshot.v3(90.0, 0.0, 60.0), 0.01, 1)
+    m
+}
+
+priv fn tower_camera(t: f32) -> bloodshot.Camera3D {
+    let u = inout((t - 13.3) / 2.5)
+    // Pull back in log distance, so the reveal keeps one steady pace over a 10x range. The aim
+    // rises with the distance, which keeps the red slab in frame the whole way.
+    let d = 1.75 * std.f32.exp(u * 2.53)
+    let far = (d - 1.75) / (1.75 * (std.f32.exp(2.53f32) - 1.0))
+    let creep = 0.10 * std.num.min<f32>(t - 12.0, 1.6) + 0.012 * std.num.max<f32>(t - 16.0, 0.0)
+    let target = bloodshot.v3(mix(0.0, 3.5, far), mix(0.02, 6.1, far), 0.0)
+    let dir = bloodshot.v3(mix(-0.62, -0.16, u) + creep, mix(0.30, 0.03, u), 1.0).unit()
+    let eye = target.add(dir.mul(d))
+    bloodshot.Camera3D.photograph(eye, target, d - 0.3 * (1.0 - u), 0.024, 0.036, mix(0.9, 5.6, clamp01(u * 3.0)))
+}
+
+priv fn s_towers(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let cam = tower_camera(t)
+    let close = tower_camera(t + st.shutter_s)
+    let up = bloodshot.v3(0.0, 1.0, 0.0)
+    st.scene3d.begin_shutter(cam, close, bloodshot.Trace3D {
+        spp: 32u32, bounces: 4u32, sample_key: .Some(77u64), denoise_passes: 4u32, coverage_filter: 0.6
+        environment: bloodshot.v3(0.0016, 0.0004, 0.0005), exposure: 1.25
+    })
+    st.scene3d.instance(r.slab, bloodshot.Transform3D {}, bloodshot.Material3D {
+        albedo: bloodshot.v3(0.72, 0.006, 0.012), roughness: 0.22, clearcoat: 1.0, coat_roughness: 0.05
+        emission: bloodshot.v3(0.42, 0.004, 0.007)
+    })
+    let dark = bloodshot.Material3D { albedo: bloodshot.v3(0.115, 0.098, 0.102), roughness: 0.38, clearcoat: 0.5, coat_roughness: 0.16 }
+    st.scene3d.instance(r.tower_a, bloodshot.Transform3D.at(bloodshot.v3(X_AB, 0.0, 0.0)), dark)
+    st.scene3d.instance(r.tower_b, bloodshot.Transform3D.at(bloodshot.v3(X_NV, 0.0, 0.0)), dark)
+    st.scene3d.instance(r.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: bloodshot.v3(0.020, 0.011, 0.012), roughness: 0.46 })
+    let aim = bloodshot.v3(3.3, 5.0, 0.0)
+    // Key from the camera's left; red edges from both sides, all outside the final frame.
+    st.scene3d.area_light(r.card, bloodshot.v3(-14.0, 15.0, 20.0), aim, up, 9.0, 14.0, bloodshot.v3(8200.0, 6500.0, 6200.0))
+    st.scene3d.area_light(r.card, bloodshot.v3(22.0, 10.0, -5.0), aim, up, 5.0, 16.0, bloodshot.v3(6000.0, 130.0, 190.0))
+    st.scene3d.area_light(r.card, bloodshot.v3(-17.0, 12.0, -7.0), aim, up, 5.0, 16.0, bloodshot.v3(5000.0, 100.0, 160.0))
+    st.scene3d.area_light(r.card, bloodshot.v3(-1.2, 1.7, 0.9), bloodshot.v3(0.0, 0.0, 0.0), up, 0.9, 0.9, bloodshot.v3(9.0, 7.6, 7.4))
+
+    // Labels ride the projected tops, so they hold through the move.
+    let aspect = 16.0 / 9.0
+    let view = cam.finder(aspect)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    let near = 1.0 - clamp01((t - 13.4) * 4.0)
+    if near > 0.0 {
+        let w = figure(r, mut st, "2.89", 64.0, 150.0, 74.0, PALE, near * clamp01((t - 12.0) * 8.0))
+        stamp(r, mut st, W_MB, 64.0 + w + 16.0, 150.0, 104.0, 0.0, PALE, near * clamp01((t - 12.0) * 8.0))
+        cap(mut st, mut v, "one", "Redline. The whole install.", 66.0, 170.0, 17.0, 0.0, PALE, near * (t - 12.4) * 5.0)
+    }
+    tag(r, mut st, mut v, view, bloodshot.v3(0.0, MB_RED * MB_UNIT, 0.5), "2.89", "Redline", HOT, (t - 15.95) * 5.0, "ta")
+    tag(r, mut st, mut v, view, bloodshot.v3(X_AB, MB_AB * MB_UNIT, 0.5), "123", "Afterburner + RTSS", PALE, (t - 15.8) * 5.0, "tb")
+    let far = clamp01((t - 15.9) * 5.0)
+    if view.project(bloodshot.v3(X_NV + 0.5, MB_NV * MB_UNIT, 0.5), aspect) is .Some(p) {
+        let x = p.u * 960.0 + 18.0
+        let y = p.v * 540.0 + 42.0
+        let w = figure(r, mut st, "609", x, y, 38.0, PALE, far)
+        stamp(r, mut st, W_MB, x + w + 8.0, y, 50.0, 0.0, PALE, far)
+        cap(mut st, mut v, "nv", "NVIDIA App", x + 2.0, y + 10.0, 15.0, 0.0, ASH, far)
+    }
+    cap(mut st, mut v, "note", "Installed size on disk. Heights to scale.", 40.0, 40.0, 14.0, 0.0, ASH, (t - 16.0) * 4.0)
+    st.layer_end(v)
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.05, bloom_threshold: 0.9, bloom_intensity: 0.10, bloom_radius_px: 30.0, star_intensity: 0.0
+        halation_intensity: 0.10, vignette: 0.22, grain: 0.012
+    })
+}
+
+priv fn tag(r: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, view: bloodshot.Viewfinder,
+            at: bloodshot.V3, mb: str, name: str, ink: ui.Color, a: f32, key: str) {
+    if a <= 0.0 { return }
+    if view.project(at, 16.0 / 9.0) is .Some(p) {
+        let x = p.u * 960.0
+        let y = p.v * 540.0 - 12.0
+        seg(mut st, x, y, x, y - 26.0 * out(a), 1.2, ink, clamp01(a))
+        let l = r.words[W_DIGITS]
+        let cell = (l.cluster_mid_x(1) - l.cluster_mid_x(0)) * 38.0 / l.cap_pt
+        let dots: f32 = if mb.len > 3 { 0.48 } else { 0.0 }
+        let total = cell * (mb.len.to_f32() - dots) + 58.0
+        let w = figure(r, mut st, mb, x - total * 0.5, y - 58.0, 38.0, ink, clamp01(a))
+        stamp(r, mut st, W_MB, x - total * 0.5 + w + 8.0, y - 58.0, 50.0, 0.0, ink, clamp01(a))
+        cap(mut st, mut v, key, name, x, y - 50.0, 15.0, 0.5, ASH, a)
+    }
+}
+
+// ── Cards and counts ─────────────────────────────────────────────────────────────────────
+
+priv fn s_card(r: Film, u: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>,
+               big: u64, small: u64, ground: ui.Color, ink: ui.Color, soft: ui.Color, note: str) {
+    rect(mut st, 0.0, 0.0, 960.0, 540.0, ground, 1.0)
+    open_shot(mut st, v, u, 0.34, 0.012)
+    stamp(r, mut st, big, 52.0, 288.0, 380.0, 0.0, ink, 1.0)
+    word(r, mut st, small, 52.0, 452.0, 700.0, 0.0, soft, u - 0.25)
+    cap(mut st, mut v, "n", note, 56.0, 486.0, 15.0, 0.0, INK, (u - 0.5) * 5.0)
+    st.layer_end(v)
+    grade_card(mut st)
+}
+
+priv const CELLS: u64 = 245
+priv const KEPT: u64 = 15
+
+priv fn s_ram(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 20.0
+    let drop = u - 2.0
+    water(mut st, t, 200.0, 430.0, 22.0, 90.0, 1.8)
+    open_shot(mut st, v, if drop < 0.0 { 9.0 } else { drop }, 0.12, 0.0)
+    for i in 0..CELLS {
+        let col = i % 35
+        let row = i / 35
+        let on = clamp01((u - 0.05 - col.to_f32() * 0.028) * 9.0)
+        if on <= 0.0 { continue }
+        let kept = col < 3 && row >= 2
+        let x = 58.0 + col.to_f32() * 24.2
+        let y = 260.0 + row.to_f32() * 24.2
+        let size = 20.0 * on
+        if kept {
+            let glow = clamp01(drop * 6.0)
+            rect(mut st, x + 10.0 - size * 0.5, y + 10.0 - size * 0.5, size, size, bloodshot.mix_color(ASH, HOT, glow), mix(0.8, 1.0, glow))
+        } else {
+            let d = std.num.max<f32>(drop - noise(i) * 0.22, 0.0)
+            let fall = y + 1500.0 * d * d
+            if fall > 560.0 { continue }
+            let a = d * (noise(i + 400) - 0.5) * 16.0
+            let c = std.f32.cos(a) * size * 0.5
+            let s = std.f32.sin(a) * size * 0.5
+            let cx = x + 10.0 + (noise(i + 900) - 0.5) * 260.0 * d
+            let cy = fall + 10.0
+            st.fill_quad_gradient(pt(cx - c + s, cy - s - c), pt(cx + c + s, cy + s - c), pt(cx + c - s, cy + s + c), pt(cx - c - s, cy - s + c),
+                ASH, ASH, ASH, ASH, 0.8)
+        }
+    }
+    let n = if drop < 0.0 { (245.0 * out(u / 0.95)).to_u64() } else { mix(245.0, 15.0, out(drop / 0.5)).to_u64() }
+    let ink = if drop < 0.0 { PALE } else { HOT }
+    let w = figure(r, mut st, "$n", 54.0, 190.0, 112.0, ink, 1.0)
+    stamp(r, mut st, W_MB, 54.0 + w + 20.0, 190.0, 158.0, 0.0, ink, 1.0)
+    if drop < 0.0 {
+        cap(mut st, mut v, "a", "MSI Afterburner + RTSS", 902.0, 150.0, 17.0, 1.0, PALE, u * 5.0)
+        cap(mut st, mut v, "b", "4 processes, idle", 902.0, 174.0, 17.0, 1.0, ASH, u * 5.0)
+    } else {
+        cap(mut st, mut v, "c", "Redline", 902.0, 150.0, 17.0, 1.0, HOT, 1.0)
+        cap(mut st, mut v, "d", "1 process, idle in the tray", 902.0, 174.0, 17.0, 1.0, PALE, 1.0)
+    }
+    cap(mut st, mut v, "e", "One square is 1 MB of memory.", 58.0, 462.0, 14.0, 0.0, ASH, 1.0)
+    st.layer_end(v)
+    grade_dark(mut st, 0.5 * kick(drop, 6.0))
+}
+
+/// Idle CPU as three pulses. Peak height is linear in the measured load.
+priv fn s_cpu(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 26.0
+    let hit = u - 2.0
+    water(mut st, t, 480.0, 300.0, 28.0, 90.0, 1.6)
+    open_shot(mut st, v, if hit < 0.0 { 9.0 } else { hit }, 0.18, 0.0)
+    if hit < 0.0 {
+        let names: [str; 3] = ["NVIDIA Overlay", "Afterburner + RTSS", "Redline"]
+        let shown: [str; 3] = ["4.92", "0.29", "0.01"]
+        let load: [f32; 3] = [4.92, 0.29, 0.01]
+        let keys: [str; 3] = ["n0", "n1", "n2"]
+        let pct: [str; 3] = ["p0", "p1", "p2"]
+        for k in 0u64..3u64 {
+            let y = 190.0 + k.to_f32() * 130.0
+            let ink = if k == 2 { HOT } else { ASH }
+            let x: f32 = 250.0
+            let py = y
+            let end = 250.0 + 480.0 * clamp01(u / 0.9)
+            while x < end {
+                let nx = x + 3.0
+                let ny = y
+                for b in 0..6 { ny -= beat_shape(nx, 290.0 + b.to_f32() * 80.0 + noise(b + k * 7) * 16.0, load[k] * 19.0) }
+                seg(mut st, x, py, nx, ny, 2.0, ink, 1.0)
+                x = nx
+                py = ny
+            }
+            cap(mut st, mut v, keys[k], names[k], 56.0, y - 11.0, 16.0, 0.0, if k == 2 { HOT } else { PALE }, 1.0)
+            let w = figure(r, mut st, shown[k], 770.0, y + 14.0, 32.0, if k == 2 { HOT } else { PALE }, 1.0)
+            cap(mut st, mut v, pct[k], "%", 776.0 + w, y - 10.0, 22.0, 0.0, ASH, 1.0)
+        }
+        cap(mut st, mut v, "f", "CPU use while idle. Pulse height to scale.", 56.0, 498.0, 14.0, 0.0, ASH, 1.0)
+    } else {
+        stamp(r, mut st, W_FLAT, 480.0, 262.0, 780.0, 0.5, HOT, 1.0)
+        rect(mut st, 0.0, 316.8, 960.0, 2.4, HOT, 1.0)
+        head(mut st, 960.0 * clamp01(hit / 1.6), 318.0, 4.5)
+        cap(mut st, mut v, "g", "0.01% CPU, idle in the tray.", 480.0, 350.0, 20.0, 0.5, PALE, (hit - 0.5) * 5.0)
+        cap(mut st, mut v, "h", "In a monitor, that's the good kind.", 480.0, 382.0, 16.0, 0.5, ASH, (hit - 1.0) * 5.0)
+    }
+    st.layer_end(v)
+    grade_dark(mut st, 0.8 * kick(hit, 6.0))
+}
+
+/// The bar fills in the time Redline takes to reach the tray: 142 ms, in real time.
+priv fn s_launch(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 30.0
+    let run = u - 0.5
+    let done = run - 0.142
+    rect(mut st, 0.0, 0.0, 960.0, 540.0, INK, 1.0)
+    open_shot(mut st, v, if done < 0.0 { 9.0 } else { done }, 0.16, 0.0)
+    cap(mut st, mut v, "p", "> Redline.exe --tray", 60.0, 96.0, 22.0, 0.0, PALE, u * 20.0)
+    rect(mut st, 60.0, 142.0, 840.0, 10.0, WINE, 0.7)
+    rect(mut st, 60.0, 142.0, 840.0 * clamp01(run / 0.142), 10.0, HOT, 1.0)
+    if done >= 0.0 {
+        let w = figure(r, mut st, "142", 52.0, 380.0, 190.0, HOT, 1.0)
+        stamp(r, mut st, W_MS, 52.0 + w + 24.0, 380.0, 190.0, 0.0, HOT, 1.0)
+        word(r, mut st, W_FOUR, 60.0, 452.0, 440.0, 0.0, PALE, done - 0.35)
+        cap(mut st, mut v, "q", "Launch to tray.", 60.0, 484.0, 15.0, 0.0, ASH, (done - 0.5) * 5.0)
+    }
+    st.layer_end(v)
+    grade_dark(mut st, 0.6 * kick(done, 7.0))
+}
+
+priv fn s_zero(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let k: u64 = if t < 33.0 { 0 } else if t < 34.0 { 1 } else { 2 }
+    let u = t - 32.0 - k.to_f32()
+    let grounds: [ui.Color; 3] = [RED, INK, PALE]
+    let tops: [ui.Color; 3] = [INK, HOT, RED]
+    let lows: [ui.Color; 3] = [PALE, PALE, INK]
+    let notes: [str; 3] = [
+        "Redline stays outside your game. Nothing is loaded into it."
+        "No custom kernel driver."
+        "No account. Your runs stay in a local SQLite file."
+    ]
+    rect(mut st, 0.0, 0.0, 960.0, 540.0, grounds[k], 1.0)
+    open_shot(mut st, v, u, 0.34, 0.02)
+    stamp(r, mut st, W_ZERO, 50.0, 268.0, 540.0, 0.0, tops[k], 1.0)
+    let widths: [f32; 3] = [760.0, 640.0, 520.0]
+    stamp(r, mut st, W_INJ + k, 52.0, 438.0, widths[k], 0.0, lows[k], clamp01(u * 14.0))
+    cap(mut st, mut v, "n", notes[k], 56.0, 474.0, 16.0, 0.0, lows[k], (u - 0.2) * 8.0)
+    st.layer_end(v)
+    if k == 1 { grade_dark(mut st, 0.4 * kick(u, 7.0)) } else { grade_card(mut st) }
+}
+
+priv fn key_cap(r: Film, mut st: bloodshot.Stage, k: u64, x: f32, w: f32, label_w: f32, down: f32) {
+    let y = 178.0 + 12.0 * down
+    rect(mut st, x, 200.0, w, 160.0, WINE, 1.0)
+    rect(mut st, x, y, w, 160.0, bloodshot.mix_color(ui.Color.srgb(46u8, 12u8, 17u8, 1.0), RED, down), 1.0)
+    rect(mut st, x, y, w, 2.0, HOT, 0.8)
+    stamp(r, mut st, k, x + w * 0.5, y + 107.0, label_w, 0.5, PALE, 1.0)
+}
+
+priv fn s_keys(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 35.0
+    rect(mut st, 0.0, 0.0, 960.0, 540.0, INK, 1.0)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 270.0, sx: 1.0 + 0.5 * inout((u - 0.62) / 0.5), sy: 1.0 + 0.5 * inout((u - 0.62) / 0.5) })
+    key_cap(r, mut st, W_ALT, 262.0, 230.0, 120.0, clamp01((u - 0.20) * 24.0))
+    stamp(r, mut st, W_PLUS, 530.0, 284.0, 34.0, 0.5, ASH, 1.0)
+    key_cap(r, mut st, W_F, 568.0, 160.0, 48.0, clamp01((u - 0.48) * 24.0))
+    st.layer_end(v)
+    grade_dark(mut st, 0.7 * kick(u - 0.5, 7.0))
+}
+
+// ── The app ──────────────────────────────────────────────────────────────────────────────
+
+/// Screens are 2320 x 1480 px. `s` is points per screenshot pixel; (`fx`, `fy`) lands at (`x`, `y`).
+priv fn screen(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, slot: u32, s: f32, fx: f32, fy: f32, x: f32, y: f32) {
+    st.bleed_begin(v)
+    st.image_clipped(slot, ui.Rect.new(x - fx * s, y - fy * s, 2320.0 * s, 1480.0 * s), ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+    st.bleed_end(v)
+}
+
+priv fn pinned(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, slot: u32, q: [ui.canvas.Pt; 4]) {
+    let w: f32 = 846.4
+    let src = ui.Rect.new(0.0, 0.0, w * 2.0, 1080.0)
+    let c: [ui.canvas.Pt; 4] = [pt(q[0].x * 2.0, q[0].y * 2.0), pt(q[1].x * 2.0, q[1].y * 2.0), pt(q[2].x * 2.0, q[2].y * 2.0), pt(q[3].x * 2.0, q[3].y * 2.0)]
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    st.layer_effect(bloodshot.gpu.LayerEffect.corner_pin(src, c))
+    st.image(slot, ui.Rect.new(0.0, 0.0, w, 540.0), 1.0)
+    st.layer_end(v)
+}
+
+priv fn fade_side(mut st: bloodshot.Stage, x0: f32, x1: f32) {
+    let clear = ui.Color { a: 0.0, ..INK }
+    st.fill_quad_gradient(pt(x0, 0.0), pt(x1, 0.0), pt(x1, 540.0), pt(x0, 540.0), INK, clear, clear, INK, 1.0)
+}
+
+priv fn s_app(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    rect(mut st, 0.0, 0.0, 960.0, 540.0, INK, 1.0)
+    if t < 39.0 {
+        let u = t - 36.0
+        let e = out(u / 0.7)
+        let d = u * 5.0
+        let x = mix(980.0, 356.0, e) - d
+        pinned(mut st, v, 1u32, [pt(x, 74.0 - d * 0.4), pt(x + 640.0, 18.0 - d), pt(x + 640.0, 520.0 + d), pt(x, 462.0 + d * 0.4)])
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        word(r, mut st, W_SEE, 50.0, 268.0, 270.0, 0.0, HOT, u - 0.15)
+        cap(mut st, mut v, "a", "One shortcut. One number.", 52.0, 294.0, 17.0, 0.0, PALE, (u - 0.6) * 5.0)
+        cap(mut st, mut v, "b", "Everything else on tap.", 52.0, 318.0, 17.0, 0.0, PALE, (u - 1.1) * 5.0)
+        cap(mut st, mut v, "s", "Real app, demo telemetry.", 52.0, 498.0, 13.0, 0.0, ASH, (u - 0.6) * 5.0)
+        st.layer_end(v)
+    } else if t < 41.5 {
+        let u = t - 39.0
+        let z = inout((u - 0.1) / 1.1)
+        let s = 0.42 * std.f32.exp(z * 0.88)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        screen(mut st, v, 2u32, s, mix(1160.0, 1094.0, z), mix(740.0, 690.0, z), mix(480.0, 640.0, z), mix(270.0, 262.0, z))
+        st.layer_end(v)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: z })
+        fade_side(mut st, 0.0, 640.0)
+        let clear = ui.Color { a: 0.0, ..INK }
+        st.fill_quad_gradient(pt(0.0, 400.0), pt(960.0, 400.0), pt(960.0, 486.0), pt(0.0, 486.0), clear, clear, INK, INK, 1.0)
+        rect(mut st, 0.0, 486.0, 960.0, 54.0, INK, 1.0)
+        st.layer_end(v)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        // Lock onto the worst frame: brackets close on the peak at (1094, 590) in the screenshot.
+        let lock = out((u - 1.0) / 0.35)
+        if lock > 0.0 {
+            let cx: f32 = 640.0
+            let cy = 262.0 + (590.0 - 690.0) * s
+            let g = mix(120.0, 30.0, lock)
+            for k in 0..4 {
+                let sx: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+                let sy: f32 = if k < 2 { -1.0 } else { 1.0 }
+                seg(mut st, cx + sx * g, cy + sy * g, cx + sx * (g - 14.0), cy + sy * g, 2.6, HOT, lock)
+                seg(mut st, cx + sx * g, cy + sy * g, cx + sx * g, cy + sy * (g - 14.0), 2.6, HOT, lock)
+            }
+        }
+        word(r, mut st, W_FIND, 50.0, 268.0, 300.0, 0.0, HOT, u - 0.5)
+        cap(mut st, mut v, "a", "Jump to the worst frame.", 52.0, 294.0, 17.0, 0.0, PALE, (u - 1.0) * 5.0)
+        cap(mut st, mut v, "b", "See what the PC was doing.", 52.0, 318.0, 17.0, 0.0, PALE, (u - 1.4) * 5.0)
+        cap(mut st, mut v, "s", "Real app, demo telemetry.", 52.0, 498.0, 13.0, 0.0, ASH, (u - 0.8) * 5.0)
+        st.layer_end(v)
+    } else {
+        let u = t - 41.5
+        let e = out(u / 0.7)
+        let d = u * 5.0
+        let x = mix(-660.0, -36.0, e) + d
+        pinned(mut st, v, 3u32, [pt(x, 18.0 - d), pt(x + 640.0, 74.0 - d * 0.4), pt(x + 640.0, 462.0 + d * 0.4), pt(x, 520.0 + d)])
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        word(r, mut st, W_PROVE, 636.0, 268.0, 280.0, 0.0, HOT, u - 0.15)
+        cap(mut st, mut v, "a", "Two runs, side by side.", 638.0, 294.0, 17.0, 0.0, PALE, (u - 0.6) * 5.0)
+        cap(mut st, mut v, "b", "Exact 1% and 0.1% lows.", 638.0, 318.0, 17.0, 0.0, PALE, (u - 1.0) * 5.0)
+        cap(mut st, mut v, "s", "Real app, demo telemetry.", 638.0, 498.0, 13.0, 0.0, ASH, (u - 0.6) * 5.0)
+        st.layer_end(v)
+    }
+    st.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        bloom_threshold: 0.72, bloom_radius_px: 26.0, bloom_intensity: 0.12, halation_intensity: 0.12, ca_px: 0.5, vignette: 0.20, grain: 0.014
+    })
+}
+
+// ── Source and sign-off ──────────────────────────────────────────────────────────────────
+
+priv fn s_code(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 44.0
+    water(mut st, t, 700.0, 440.0, 46.0, 90.0, 2.0)
+    open_shot(mut st, v, if u < 2.0 { 9.0 } else { u - 2.0 }, 0.07, 0.0)
+    let keys: [str; 9] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]
+    let typed = (u / 1.7 * 300.0).to_i64()
+    let before: i64 = 0
+    for k in 0u64..9u64 {
+        let line = CODE[k]
+        let left = typed - before
+        before += line.len.to_i64()
+        if left <= 0 { break }
+        let n = std.num.min<u64>(left.to_u64(), line.len)
+        let y = 60.0 + k.to_f32() * 27.0
+        let hot = (k == 1 || k == 7) && u > 2.0
+        if hot { rect(mut st, 48.0, y - 3.0, 864.0 * out((u - 2.0) / 0.4), 26.0, RED, 0.55) }
+        let ink = if hot { PALE } else if k == 0 || k == 8 { HOT } else { ui.Color.srgb(232u8, 120u8, 112u8, 1.0) }
+        cap(mut st, mut v, keys[k], line[0..n], 60.0, y, 18.5, 0.0, ink, 1.0)
+        if n < line.len { rect(mut st, 61.0 + n.to_f32() * MONO_EM * 18.5, y + 1.0, 9.0, 19.0, PALE, 1.0) }
+    }
+    word(r, mut st, W_WRITTEN, 56.0, 420.0, 700.0, 0.0, HOT, u - 2.0)
+    cap(mut st, mut v, "n", "src/statistics.blood. How Redline spots a stutter.", 60.0, 456.0, 16.0, 0.0, PALE, (u - 2.5) * 5.0)
+    cap(mut st, mut v, "m", "2.86 MB exe. 45 native tests.", 60.0, 480.0, 16.0, 0.0, ASH, (u - 3.0) * 5.0)
+    st.layer_end(v)
+    grade_dark(mut st, 0.4 * kick(u - 2.0, 6.0))
+}
+
+priv fn s_end(r: Film, t: f32, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let u = t - 48.0
+    water(mut st, t, 480.0, 278.0, 48.0, 50.0, 3.0)
+    let lap = if u < 1.9 { -200.0 } else if u < 3.9 { (u - 1.9) * 760.0 } else { (u - 3.9) * 760.0 }
+    title(r, mut st, v, u, 269.0, 800.0, lap)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    cap(mut st, mut v, "a", "github.com/nethangabrielb/redline", 480.0, 440.0, 22.0, 0.5, PALE, (u - 1.0) * 4.0)
+    cap(mut st, mut v, "b", "Free and open source. Windows 11 x64.", 480.0, 472.0, 16.0, 0.5, HOT, (u - 1.5) * 4.0)
+    cap(mut st, mut v, "c", "Film made in Bloodshot.", 480.0, 505.0, 13.0, 0.5, ASH, (u - 2.0) * 4.0)
+    st.layer_end(v)
+    let dark = clamp01((u - 5.2) / 0.75)
+    if dark > 0.0 {
+        st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: dark })
+        rect(mut st, 0.0, 0.0, 960.0, 540.0, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 1.0)
+        st.layer_end(v)
+    }
+    grade_dark(mut st, kick(u, 4.0))
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(r: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if t < 6.0 { s_mark(r, t, mut stage, mut v) }
+            else if t < 8.0 { s_files(r, t, mut stage, mut v) }
+            else if t < 12.0 { s_title(r, t, mut stage, mut v) }
+            else if t < 18.0 { s_towers(r, t, mut stage, mut v) }
+            else if t < 20.0 { s_card(r, t - 18.0, mut stage, mut v, W_43, W_SMALLER, RED, INK, PALE, "2.89 MB installed, against 123.28 MB for MSI Afterburner + RTSS.") }
+            else if t < 24.0 { s_ram(r, t, mut stage, mut v) }
+            else if t < 26.0 { s_card(r, t - 24.0, mut stage, mut v, W_16, W_LESS, PALE, RED, INK, "15.4 MB idle in the tray, against 245 MB for MSI Afterburner + RTSS.") }
+            else if t < 30.0 { s_cpu(r, t, mut stage, mut v) }
+            else if t < 32.0 { s_launch(r, t, mut stage, mut v) }
+            else if t < 35.0 { s_zero(r, t, mut stage, mut v) }
+            else if t < 36.0 { s_keys(r, t, mut stage, mut v) }
+            else if t < 44.0 { s_app(r, t, mut stage, mut v) }
+            else if t < 48.0 { s_code(r, t, mut stage, mut v) }
+            else { s_end(r, t, mut stage, mut v) }
+        }
+    }
+}
+
+// ── Sound: 120 BPM, D phrygian. Bar n starts at 2(n - 1) seconds. ────────────────────────
+
+priv fn at(s: f64) -> u64 { (s * 1000000000.0).to_u64() }
+
+priv fn music() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), bloodshot.ms(END_S * 1000))
+    let kit = audio.Rack.braun_kit().punch(0.95).grit(0.30)
+    let sub = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck()
+    sc.space(2.4, 18.0, 0.55, 1.1)
+
+    // The heart: bars 1-3, and again under the sign-off.
+    sc.drums(kit, .Kick, 1u32, 3u32, "x..o....x..o....", "9..6....9..6....")
+    sc.drums(kit, .Kick, 25u32, 26u32, "x..o............", "9..6............")
+    // Bar 4: the crush.
+    sc.drums(kit, .Rim, 4u32, 4u32, "xxxxxxxxxxxxxxxx", "2233445566778899")
+    sc.riser_ns(audio.Rack.tension_riser(), at(6.0), at(8.0), -7.0)
+    // Title and towers: half time, wide.
+    sc.drums(kit, .Kick, 5u32, 9u32, "X.........x.....", "9.........7.....")
+    sc.drums(kit, .Clap, 5u32, 9u32, "........x.......", "........8.......")
+    sc.reese(sub, 5u32, 9u32, "1~~~~~~~2~~~1~~~", "8.......7...7...", 1, 60.0, audio.ReeseTone {})
+    sc.drums(kit, .ClosedHat, 7u32, 9u32, "x.x.x.x.x.x.x.x.", "4.3.5.3.4.3.5.4.")
+    sc.riser_ns(audio.Rack.tension_riser(), at(15.0), at(18.0), -9.0)
+    // Benchmarks: full drive, bars 10-14.
+    drive(mut sc, kit, sub, 10u32, 14u32)
+    // Bars 15-16: the flatline holds alone, then the launch. Bar 17: three zeros.
+    sc.drums(kit, .Kick, 17u32, 17u32, "X.......X.......", "9.......9.......")
+    sc.drums(kit, .Kick, 18u32, 18u32, "X...............", "9...............")
+    sc.riser_ns(audio.Rack.tension_riser(), at(34.6), at(36.0), -8.0)
+    // The app: full drive plus the hook, bars 19-22.
+    drive(mut sc, kit, sub, 19u32, 22u32)
+    sc.pluck(glass, 19u32, 22u32, "1..5..8..5..2..1", "8..6..7..5..7..6", 4)
+    // Code: only the kick, the sub and the keys.
+    sc.drums(kit, .Kick, 23u32, 24u32, "X...x...X...x...", "9...7...9...8...")
+    sc.reese(sub, 23u32, 24u32, "1~~~~~~~2~~~~~~~", "7.......7.......", 1, 40.0, audio.ReeseTone {})
+    sc.riser_ns(audio.Rack.tension_riser(), at(46.0), at(48.0), -8.0)
+
+    let hits: [f64; 14] = [3.0, 8.0, 12.0, 18.0, 22.0, 24.0, 28.0, 30.642, 32.0, 33.0, 34.0, 36.0, 46.0, 48.0]
+    for h in hits { sc.boom(audio.BoomSpec { at_ns: at(h), vel: if h == 8.0 || h == 48.0 { 1.25 } else { 0.95 }, decay_ms: 900.0 }) }
+    let horns: [f64; 4] = [3.0, 8.0, 18.0, 48.0]
+    for h in horns { sc.braam(audio.BraamSpec { at_ns: at(h), dur_ns: at(if h == 3.0 { 0.9 } else { 2.4 }), midi: 26.0, swell_ms: 60.0, vel: 0.85 }) }
+    let swells: [f64; 5] = [3.0, 8.0, 18.0, 28.0, 48.0]
+    for h in swells { sc.swell(audio.SwellCue { end_ns: at(h), len_ns: at(0.9) }) }
+    // A cold open chord under the first line, and a last one under the name.
+    for h in [0.0f64, 48.0f64] {
+        for n in [50.0f32, 57.0f32, 63.0f32] {
+            sc.glass(audio.GlassSpec { at_ns: at(h), midi: n, vel: 0.30, attack_ms: 500.0, decay_mul: 3.0, detune_cents: 7.0 })
+        }
+    }
+    sc.tail_fade(at(51.6))
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+priv fn drive(mut sc: audio.Score, kit: audio.Rack, sub: audio.Rack, a: u32, b: u32) {
+    sc.drums(kit, .Kick, a, b, "X...X...X...X.x.", "9...9...9...9.6.")
+    sc.drums(kit, .Clap, a, b, "....x.......x...", "....9.......9...")
+    sc.drums(kit, .ClosedHat, a, b, "x.xxx.xxx.xxx.xx", "3.645.634.635.65")
+    sc.drums(kit, .OpenHat, a, b, "..x...x...x...x.", "..5...5...5...6.")
+    sc.reese(sub, a, b, "1.11.1.12.22.3.2", "9.67.8.69.67.8.7", 1, 20.0, audio.ReeseTone {})
+}
+
+priv fn effects(mut fx: audio.sfx.Track) {
+    // The running count of files.
+    for i in 0u64..54u64 { fx.ticker_tick(at(6.0 + i.to_f64() * 0.025), 0.8 + i.to_f64() * 0.012, 0.16) }
+    fx.whoosh(at(13.3), 2600.0, 160.0, 1400.0, -0.5, 0.5, .Accent)
+    for i in 0u64..32u64 { fx.ticker_tick(at(20.05 + i.to_f64() * 0.028), 0.9, 0.14) }
+    fx.whoosh(at(22.0), 700.0, 1800.0, 140.0, 0.0, 0.4, .Accent)
+    // The flatline: one steady monitor tone.
+    fx.glide_tone(at(28.05), 1700.0, 880.0, 880.0, 0.0, 0.0, 0.10)
+    fx.key_press(at(30.0), 0.0, .Accent)
+    fx.lock_hit(at(30.642), 1320.0, 0.0, .Accent)
+    fx.key_press(at(35.2), -0.2, .Hero)
+    fx.key_press(at(35.48), 0.2, .Hero)
+    fx.whoosh(at(36.0), 600.0, 300.0, 1600.0, 0.8, 0.1, .Accent)
+    fx.whoosh(at(39.1), 1000.0, 200.0, 1500.0, 0.0, 0.2, .Tactile)
+    fx.lock_hit(at(40.2), 1760.0, 0.2, .Accent)
+    fx.whoosh(at(41.5), 600.0, 300.0, 1600.0, -0.8, -0.1, .Accent)
+    for i in 0u64..26u64 { fx.key_tick(at(44.0 + i.to_f64() * 0.066 + noise(i).to_f64() * 0.02), -0.2 + 0.4 * noise(i + 50), 0.20) }
+}
+
+priv fn soundtrack() -> audio.Buffer {
+    let mix = bloodshot.MixGraph.new(bloodshot.ms(END_S * 1000), 48000u32)
+    mix.add_music(music(), 0, 0, bloodshot.ms(END_S * 1000), 0.0)
+    effects(mut mix.foley)
+    mix.target_lufs = -14.5
+    let out = mix.bounce_report()
+    out.buffer
+}
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let _ = bloodshot.register_font_file("C:/Windows/Fonts/timesbd.ttf", SERIF)
+    let _ = bloodshot.register_font_file("C:/Windows/Fonts/consola.ttf", MONO)
+    let words: Vec<bloodshot.DisplayLine> = []
+    for w in WORDS {
+        words.push(bloodshot.DisplayLine.shape(w, bloodshot.DisplayFace {
+            slot: SERIF, size_pt: 240.0, squeeze: 0.70, tracking_em: -0.02, shape_scale: .Some(3.0)
+        })?)
+    }
+    let g = bloodshot.Geometry3D {}
+    let film = Film {
+        words: move words
+        slab: g.add(stack(MB_RED)), tower_a: g.add(stack(MB_AB)), tower_b: g.add(stack(MB_NV))
+        floor: g.add(ground()), card: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    let marks: [u64; 14] = [0, 6000, 8000, 12000, 18000, 20000, 24000, 26000, 30000, 32000, 35000, 36000, 44000, 48000]
+    let names: [str; 14] = ["Mark", "Files", "Title", "Towers", "Smaller", "Ram", "Less", "Cpu", "Launch", "Zero", "Keys", "App", "Code", "End"]
+    for i in 0u64..14u64 {
+        seq.seek(bloodshot.ms(marks[i]))
+        let _ = seq.beat(names[i])
+    }
+    seq.seek(bloodshot.ms(END_S * 1000))
+    let cuts: Vec<u64> = []
+    for c in [3000u64, 4000, 6000, 8000, 12000, 18000, 20000, 22000, 24000, 26000, 28000, 30000, 32000, 33000, 34000, 35000, 36000, 39000, 41500, 44000, 48000] {
+        cuts.push(bloodshot.ms(c))
+    }
+    cuts.push(at(30.642))
+    if path.len > 0 { bloodshot.write_wav_i16(path, soundtrack())? }
+    bloodshot.Scene<Film> {
+        title: "Redline", duration_ns: bloodshot.ms(END_S * 1000), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60(), rig: move film, geometry: move g, cuts: move cuts
+        fonts: [bloodshot.FontSpec { slot: SERIF, spec: "C:/Windows/Fonts/timesbd.ttf" }, bloodshot.FontSpec { slot: MONO, spec: "C:/Windows/Fonts/consola.ttf" }]
+        images: [
+            bloodshot.ImageSpec { slot: 1u32, path: "assets/redline/overview.png" }
+            bloodshot.ImageSpec { slot: 2u32, path: "assets/redline/live-metrics.png" }
+            bloodshot.ImageSpec { slot: 3u32, path: "assets/redline/comparisons.png" }
+            bloodshot.ImageSpec { slot: 4u32, path: "assets/redline/files.png" }
+        ]
+        audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => {
+                let (pid, nonce) = std.sys.Fs.temp_seed("redline")
+                let wav = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "bloodshot-redline-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                bloodshot.run_scene_cli(build_scene(wav)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Redline: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

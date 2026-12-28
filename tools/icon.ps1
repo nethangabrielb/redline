@@ -2,19 +2,47 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-# Draw directly at each Windows shell size. The open bowl and separated
-# tach-red leg keep the silhouette clear even in the notification area.
+# The showcase film's title card: a glowing R standing on the red line's waterline, drawn
+# directly at each Windows shell size. Below 40 px the reflection and glow are dropped, and
+# the R grows to fill the space.
+function Get-Letter([single] $X, [single] $Y, [single] $Width, [single] $Height) {
+    $path = [Drawing.Drawing2D.GraphicsPath]::new()
+    $family = [Drawing.FontFamily]::new('Times New Roman')
+    $path.AddString('R', $family, 1, 200, [Drawing.PointF]::new(0, 0), [Drawing.StringFormat]::GenericTypographic)
+    $matrix = [Drawing.Drawing2D.Matrix]::new($path.GetBounds(), [Drawing.PointF[]] @(
+        [Drawing.PointF]::new($X, $Y), [Drawing.PointF]::new($X + $Width, $Y),
+        [Drawing.PointF]::new($X, $Y + $Height)))
+    $path.Transform($matrix)
+    $matrix.Dispose()
+    $family.Dispose()
+    return $path
+}
+
+function Add-Glow($Graphics, $Path, [int] $Reach) {
+    for ($width = $Reach; $width -ge 4; $width -= 4) {
+        $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(11, 255, 58, 44), $width)
+        $pen.LineJoin = 'Round'
+        $Graphics.DrawPath($pen, $Path)
+        $pen.Dispose()
+    }
+}
+
 function New-Frame([int] $Size) {
+    $small = $Size -lt 40
     $bitmap = [Drawing.Bitmap]::new($Size, $Size)
     $g = [Drawing.Graphics]::FromImage($bitmap)
     $tile = [Drawing.Drawing2D.GraphicsPath]::new()
-    $letter = [Drawing.Drawing2D.GraphicsPath]::new()
-    $graphite = [Drawing.Drawing2D.LinearGradientBrush]::new(
-        [Drawing.Point]::new(0, 0), [Drawing.Point]::new(32, 256),
-        [Drawing.Color]::FromArgb(51, 55, 62), [Drawing.Color]::FromArgb(18, 20, 25))
-    $edge = [Drawing.Pen]::new([Drawing.Color]::FromArgb(92, 158, 165, 176), 2)
-    $white = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(247, 248, 245))
-    $red = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(255, 55, 64))
+    $trace = [Drawing.Drawing2D.GraphicsPath]::new()
+    $letter = if ($small) { Get-Letter 46 32 164 164 } else { Get-Letter 50 36 160 142 }
+    $wine = [Drawing.Drawing2D.LinearGradientBrush]::new(
+        [Drawing.Point]::new(0, -1), [Drawing.Point]::new(0, 257),
+        [Drawing.Color]::FromArgb(22, 5, 9), [Drawing.Color]::FromArgb(66, 6, 19))
+    $edge = [Drawing.Pen]::new([Drawing.Color]::FromArgb(120, 255, 96, 84), 2)
+    $hot = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(255, 74, 62))
+    $mirror = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(92, 226, 28, 40))
+    # Two whole pixels at small sizes; a fixed share of the tile above that.
+    $weight = if ($small) { 512.0 / $Size } else { [Math]::Max(9, 512.0 / $Size) }
+    $pale = [Drawing.Pen]::new([Drawing.Color]::FromArgb(255, 222, 212), $weight)
     $stream = [IO.MemoryStream]::new()
     try {
         $g.SmoothingMode = 'AntiAlias'
@@ -25,24 +53,26 @@ function New-Frame([int] $Size) {
         $tile.AddArc(143, 143, 108, 108, 0, 90)
         $tile.AddArc(5, 143, 108, 108, 90, 90)
         $tile.CloseFigure()
-        $g.FillPath($graphite, $tile)
+        $g.FillPath($wine, $tile)
+        $g.SetClip($tile)
+        # Centre the line on a pixel boundary so its rows stay solid.
+        $base = if ($small) { 210 } else { 187 }
+        $y = [single] ([Math]::Round($base * $Size / 256.0) * 256.0 / $Size)
+        $trace.AddLine([single] -8, $y, [single] 264, $y)
+        if (!$small) {
+            $state = $g.Save()
+            $g.TranslateTransform(0, 2 * $y)
+            $g.ScaleTransform(1, -1)
+            $g.FillPath($mirror, $letter)
+            $g.Restore($state)
+            Add-Glow $g $letter 28
+            Add-Glow $g $trace 24
+        }
+        $g.FillPath($hot, $letter)
+        $g.DrawPath($pale, $trace)
+        $g.ResetClip()
         $g.DrawPath($edge, $tile)
 
-        $letter.AddLine(44, 204, 76, 52)
-        $letter.AddLine(76, 52, 163, 52)
-        $letter.AddBezier(163, 52, 201, 52, 216, 74, 208, 106)
-        $letter.AddBezier(208, 106, 202, 133, 182, 147, 154, 147)
-        $letter.AddLine(154, 147, 111, 147)
-        $letter.AddLine(111, 147, 118, 115)
-        $letter.AddLine(118, 115, 151, 115)
-        $letter.AddBezier(151, 115, 171, 115, 176, 86, 156, 86)
-        $letter.AddLine(156, 86, 109, 86)
-        $letter.AddLine(109, 86, 84, 204)
-        $letter.CloseFigure()
-        $g.FillPath($white, $letter)
-        $g.FillPolygon($red, [Drawing.Point[]] @(
-            [Drawing.Point]::new(114, 159), [Drawing.Point]::new(164, 159),
-            [Drawing.Point]::new(205, 204), [Drawing.Point]::new(153, 204)))
         # Classic BGRA DIBs also work with resource readers that predate PNG icons.
         $stride = 4 * $Size
         $maskStride = 4 * [int][Math]::Ceiling($Size / 32.0)
@@ -76,7 +106,7 @@ function New-Frame([int] $Size) {
         }
         return ,$stream.ToArray()
     } finally {
-        foreach ($item in $stream, $red, $white, $edge, $graphite, $letter, $tile, $g, $bitmap) {
+        foreach ($item in $stream, $pale, $hot, $mirror, $edge, $wine, $letter, $trace, $tile, $g, $bitmap) {
             $item.Dispose()
         }
     }

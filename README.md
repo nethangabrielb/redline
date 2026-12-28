@@ -12,7 +12,7 @@
 [![Zero Kernel Drivers](https://img.shields.io/badge/kernel%20drivers-none-111827?style=flat-square)](#why-redline)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563EB?style=flat-square)](LICENSE)
 
-*Install once (1.59 MB MSI, no admin required), launch a game, press **Alt+F** for one readable real Present FPS number.*  
+*Install once (1.61 MB MSI, no admin required), launch a game, press **Alt+F** for one readable real Present FPS number.*  
 *Inspect frame-time spikes with aligned 1 Hz sensors, record **Alt+B** benchmarks with exact 1% / 0.1% lows, and compare runs side by side — without RTSS, Afterburner, game hooking, custom kernel drivers, or cloud accounts.*
 
 [![Redline showcase film: click to watch with sound](video/preview.gif)](video/redline-showcase.mp4)
@@ -66,7 +66,7 @@ Measured directly on **Windows 11 Build 26300 x64** (`Intel Core i5-13420H` 12 t
 
 | Monitor | Installed Disk Size | Installed Files | UAC Manifest | Relative Size |
 | --- | ---: | ---: | --- | ---: |
-| **Redline 1.0.0** | **2.89 MB** *(1.59 MB MSI)* | **7** | `asInvoker` (no admin) | **1×** |
+| **Redline 1.0.0** | **2.89 MB** *(1.61 MB MSI)* | **7** | `asInvoker` (no admin) | **1×** |
 | **MSI Afterburner + RTSS** | **123.28 MB** *(63.63 + 59.65 MB)* | **4,612** | `requireAdministrator` | **42.7× larger** *(658× files)* |
 | **NVIDIA App** | **608.98 MB** | **538** | `asInvoker` | **210.7× larger** |
 

@@ -12,7 +12,7 @@ This comparison evaluates **Redline 1.0.0** honestly against the main Windows ga
 
 | Tool (measured on test machine) | Installed Disk Size | Installed Files | UAC Manifest | Relative Disk Size |
 | --- | ---: | ---: | --- | --- |
-| **Redline 1.0.0** | **2.89 MB** *(1.59 MB MSI)* | **7** | `asInvoker` (no admin) | **1× (baseline)** |
+| **Redline 1.0.0** | **2.89 MB** *(1.61 MB MSI)* | **7** | `asInvoker` (no admin) | **1× (baseline)** |
 | **MSI Afterburner + RTSS** | **123.28 MB** *(63.63 + 59.65 MB)* | **4,612** *(2,981 + 1,631)* | `requireAdministrator` (both EXEs) | **42.7× larger** (658× files) |
 | **NVIDIA App** | **608.98 MB** | **538** | `asInvoker` (`NVIDIA Overlay.exe`) | **210.7× larger** |
 

@@ -23,6 +23,7 @@ struct Snapshot {
     origin: u64 = 0
     fps: f64 = 0.0
     ms: f64 = 0.0
+    frozen: bool = false
     duration: u64 = 0
     elapsed: u64 = 0
     stats: Summary = Summary {}
@@ -54,6 +55,7 @@ struct Engine {
     warned: bool = false
     last_publish: u64 = 0
     last_loss: u64 = 0
+    clock: u64 = 0 // capture clock in microseconds; 0 until known
 }
 
 priv fn stream_open(mut s: Stream, disk: std.sync.Channel<Parcel>, game: Game, automatic: bool, benchmark: bool, at: u64, utc: i64) {
@@ -163,13 +165,23 @@ fn engine_end(mut e: Engine, disk: std.sync.Channel<Parcel>, at: u64, hz: u64, u
     result
 }
 
+// Live values are measured on the capture clock, not the wall clock. Late
+// delivery stops that clock, so it cannot look like a missing frame. A clock
+// that moves on without new frames proves the game itself stopped presenting.
 fn engine_snapshot(e: Engine, now: u64) -> Snapshot {
     let t = since(now, e.session.origin)
-    let n = std.num.min(e.session.stats.used, 640u64)
-    let x = Snapshot { generation: e.generation, origin: e.session.origin, fps: stats_live(e.session.stats, t), duration: t,
+    let clock = if e.clock == 0 { now } else { std.num.min(e.clock, now) }
+    let silent = since(now, clock) >= 3000000
+    let edge = std.num.max(clock, e.seq.last)
+    let n = std.num.min(e.session.stats.used, if e.graph { 1600u64 } else { 640u64 })
+    let x = Snapshot { generation: e.generation, origin: e.session.origin, fps: if silent { 0.0 } else { stats_live(e.session.stats, since(edge, e.session.origin)) }, duration: t,
         stats: stats_summary(e.session.stats), approximate: stats_approximate(e.session.stats), frames: Vec.filled<Frame>(n, Frame {}) }
     let _ = stats_recent(e.session.stats, mut x.frames.items.slice_mut(0, n))
-    if n > 0 && x.fps > 0.0 { x.ms = x.frames[n - 1].dt_us.to_f64() / 1000.0 }
+    if x.fps > 0.0 { x.ms = 1000.0 / x.fps }
+    else if !silent && x.stats.count > 0 && since(edge, e.seq.last) >= 1000000 {
+        x.frozen = true
+        x.ms = since(edge, e.seq.last).to_f64() / 1000.0
+    }
     if e.rec.start != 0 {
         x.bench = stats_summary(e.bench.stats)
         x.elapsed = since(if e.rec.stop != 0 { e.rec.stop } else { now }, e.rec.start)
@@ -179,10 +191,11 @@ fn engine_snapshot(e: Engine, now: u64) -> Snapshot {
 }
 
 priv fn read_batch(mut e: Engine, disk: std.sync.Channel<Parcel>, mut batch: [Present], wait: u32, hz: u64) -> i32 needs { PresentHost, TimerHost } {
-    let lost = [0u64; 1]
-    let n = PresentHost.read(mut batch, wait, mut lost)
+    let status = [0u64; 2]
+    let n = PresentHost.read(mut batch, wait, mut status)
     let utc = epoch()
-    if lost[0] != 0 { e.seq.gap |= GAP | LOST; e.last_loss = monotonic(hz) }
+    if status[1] != 0 { e.clock = micros(status[1], hz) }
+    if status[0] != 0 { e.seq.gap |= GAP | LOST; e.last_loss = monotonic(hz) }
     if n > 0 { for i in 0u64..n.to_u64() { process_present(mut e, disk, batch[i], hz, utc) } }
     n
 }

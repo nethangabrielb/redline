@@ -19,6 +19,8 @@ pub extern service GameHost {
     fn wait_process(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
     fn times(handle: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
     fn image(handle: u64, flags: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn immersive(hwnd: u64) -> i32 = "rl_game_immersive"
+    fn gpu_time(pid: u32) -> i64 = "rl_game_gpu_time"
 }
 
 priv fn game_pid(hwnd: u64) -> u32 needs { GameHost } {
@@ -100,52 +102,102 @@ fn game_foreground() -> Game needs { GameHost } {
     move g
 }
 
+const NOT_GAME: u32 = 0
+const MAYBE_GAME: u32 = 1
+const IS_GAME: u32 = 2
+
+// Full-screen programs that also keep the GPU busy but are not games.
+priv fn game_ordinary(exe: str) -> bool {
+    match exe {
+        "vlc.exe" | "mpv.exe" | "mpc-hc.exe" | "mpc-hc64.exe" | "mpc-be.exe" | "mpc-be64.exe" | "potplayer.exe" | "potplayermini64.exe" => true,
+        "wmplayer.exe" | "microsoft.media.player.exe" | "video.ui.exe" | "kodi.exe" | "plex.exe" | "stremio.exe" | "spotify.exe" => true,
+        "powerpnt.exe" | "photos.exe" | "acrobat.exe" | "soffice.bin" | "zoom.exe" | "ms-teams.exe" | "slack.exe" | "telegram.exe" => true,
+        "mstsc.exe" | "vmware.exe" | "vmware-vmx.exe" | "virtualboxvm.exe" | "vmconnect.exe" | "parsecd.exe" | "anydesk.exe" | "teamviewer.exe" => true,
+        "applicationframehost.exe" | "lockapp.exe" | "logonui.exe" | "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe" => true,
+        "snippingtool.exe" | "screenclippinghost.exe" | "textinputhost.exe" | "taskmgr.exe" | "nvidia app.exe" | "nvidia share.exe" => true,
+        "windowsterminal.exe" | "wezterm-gui.exe" | "alacritty.exe" | "devenv.exe" | "code.exe" | "zed.exe" | "photoshop.exe" | "resolve.exe" => true,
+        "msedgewebview2.exe" | "vivaldi.exe" | "zen.exe" | "librewolf.exe" | "redline.exe" => true,
+        _ => exe.ends_with(".scr"),
+    }
+}
+
 // Normalize only the local classification buffer. Never return the path.
-fn game_recognized(mut image: [u16], cls: str) -> bool {
+fn game_classify(mut image: [u16], cls: str) -> u32 {
     for c in mut image {
         if c >= 65 && c <= 90 { c += 32 }
     }
     let path = std.utf16.utf16_to_utf8_lossy(image)
     let start = (path.rfind("\\") ?? path.len)
-    if start == path.len || !path.ends_with(".exe") { return false }
+    if start == path.len || !path.ends_with(".exe") { return NOT_GAME }
     let exe = path[start + 1..]
-    if cls.starts_with("Chrome_WidgetWin_") || cls == "MozillaWindowClass" || cls == "#32770" || cls == "CabinetWClass" { return false }
+    if cls.starts_with("Chrome_WidgetWin_") || cls == "MozillaWindowClass" || cls == "#32770" || cls == "CabinetWClass" { return NOT_GAME }
     // Helpers can share both an engine class and an install tree with a game.
-    if exe.contains("launcher") || exe.contains("updater") || exe.contains("bootstrap") || exe.contains("helper") { return false }
-    if exe.contains("crashreport") || exe.contains("crashpad") || exe.contains("crashhandler") || exe.contains("crashsender") { return false }
-    if exe.contains("overlay") || exe.contains("anticheat") || exe.contains("editor") || exe.contains("install") || exe.contains("configurator") { return false }
+    if exe.contains("launcher") || exe.contains("updater") || exe.contains("bootstrap") || exe.contains("helper") { return NOT_GAME }
+    if exe.contains("crashreport") || exe.contains("crashpad") || exe.contains("crashhandler") || exe.contains("crashsender") { return NOT_GAME }
+    if exe.contains("overlay") || exe.contains("anticheat") || exe.contains("editor") || exe.contains("install") || exe.contains("configurator") { return NOT_GAME }
     match exe {
-        "steam.exe" | "galaxyclient.exe" | "battle.net.exe" | "eadesktop.exe" | "riotclientservices.exe" => return false,
-        "leagueclient.exe" | "leagueclientux.exe" | "ubisoftconnect.exe" | "playgtav.exe" | "start_protected_game.exe" => return false,
-        "chrome.exe" | "firefox.exe" | "msedge.exe" | "brave.exe" | "opera.exe" | "discord.exe" | "explorer.exe" => return false,
-        "unity.exe" | "blender.exe" | "wallpaper32.exe" | "wallpaper64.exe" | "losslessscaling.exe" | "obs64.exe" | "obs32.exe" | "godot.exe" => return false,
-        "vrmonitor.exe" | "vrdashboard.exe" | "vrcompositor.exe" | "steamvr.exe" | "setup.exe" | "server.exe" => return false,
-        "minecraft.windows.exe" | "robloxplayerbeta.exe" | "genshinimpact.exe" | "starrail.exe" => return true,
-        "wow.exe" | "wowclassic.exe" | "overwatch.exe" | "diablo iv.exe" | "league of legends.exe" => return true,
-        "ffxiv_dx11.exe" | "gta5.exe" | "rdr2.exe" | "osu!.exe" => return true,
-        "javaw.exe" => return cls == "GLFW30" && (path.contains("\\minecraft") || path.contains("\\.minecraft\\")),
+        "steam.exe" | "galaxyclient.exe" | "battle.net.exe" | "eadesktop.exe" | "riotclientservices.exe" => return NOT_GAME,
+        "leagueclient.exe" | "leagueclientux.exe" | "ubisoftconnect.exe" | "playgtav.exe" | "start_protected_game.exe" => return NOT_GAME,
+        "chrome.exe" | "firefox.exe" | "msedge.exe" | "brave.exe" | "opera.exe" | "discord.exe" | "explorer.exe" => return NOT_GAME,
+        "unity.exe" | "blender.exe" | "wallpaper32.exe" | "wallpaper64.exe" | "losslessscaling.exe" | "obs64.exe" | "obs32.exe" | "godot.exe" => return NOT_GAME,
+        "vrmonitor.exe" | "vrdashboard.exe" | "vrcompositor.exe" | "steamvr.exe" | "setup.exe" | "server.exe" => return NOT_GAME,
+        "minecraft.windows.exe" | "robloxplayerbeta.exe" | "genshinimpact.exe" | "starrail.exe" => return IS_GAME,
+        "wow.exe" | "wowclassic.exe" | "overwatch.exe" | "diablo iv.exe" | "league of legends.exe" => return IS_GAME,
+        "ffxiv_dx11.exe" | "gta5.exe" | "rdr2.exe" | "osu!.exe" => return IS_GAME,
+        "javaw.exe" => return if cls == "GLFW30" && (path.contains("\\minecraft") || path.contains("\\.minecraft\\")) { IS_GAME } else { NOT_GAME },
         _ => {}
     }
-    if cls == "UnityWndClass" || cls == "UnrealWindow" || cls == "Valve001" || cls == "CryENGINE" { return true }
-    if exe.ends_with("-win64-shipping.exe") { return true }
+    if cls == "UnityWndClass" || cls == "UnrealWindow" || cls == "Valve001" || cls == "CryENGINE" { return IS_GAME }
+    if exe.ends_with("-win64-shipping.exe") { return IS_GAME }
     let dir = path[..start]
-    if dir.contains("\\steamapps\\common\\") || dir.contains("\\gog games\\") || dir.contains("\\xboxgames\\") { return true }
-    if dir.contains("\\ea games\\") || dir.contains("\\origin games\\") || dir.contains("\\ubisoft game launcher\\games\\") { return true }
-    dir.contains("\\epic games\\") && !dir.contains("\\epic games\\launcher") && !dir.contains("\\epic games\\ue_")
+    if dir.contains("\\steamapps\\common\\") || dir.contains("\\gog games\\") || dir.contains("\\xboxgames\\") { return IS_GAME }
+    if dir.contains("\\ea games\\") || dir.contains("\\origin games\\") || dir.contains("\\ubisoft game launcher\\games\\") { return IS_GAME }
+    if dir.contains("\\epic games\\launcher") || dir.contains("\\epic games\\ue_") { return NOT_GAME }
+    if dir.contains("\\epic games\\") { return IS_GAME }
+    if game_ordinary(exe) { NOT_GAME } else { MAYBE_GAME }
 }
 
-fn game_candidate(g: Game) -> bool needs { GameHost } {
-    if g.width < 320 || g.height < 180 || g.born == 0 || game_pid(g.hwnd) != g.pid { return false }
+fn game_kind(g: Game) -> u32 needs { GameHost } {
+    if g.width < 320 || g.height < 180 || g.born == 0 || game_pid(g.hwnd) != g.pid { return NOT_GAME }
     let handle = game_open(g.pid)
-    if handle == 0 { return false }
+    if handle == 0 { return NOT_GAME }
     defer GameHost.close_process(handle)
     let path = [0u16; 32768]
     let n = 32768u32
-    if GameHost.image(handle, 0, mut path, mut n) == 0 || game_birth(handle) != g.born { return false }
+    if GameHost.image(handle, 0, mut path, mut n) == 0 || game_birth(handle) != g.born { return NOT_GAME }
     let cls = [0u16; 256]
     let count = GameHost.class_name(g.hwnd, mut cls, 256)
-    if count <= 0 { return false }
-    game_recognized(mut path[..n.to_u64()], std.utf16.utf16_to_utf8_lossy(cls[..count.to_u64()]))
+    if count <= 0 { return NOT_GAME }
+    game_classify(mut path[..n.to_u64()], std.utf16.utf16_to_utf8_lossy(cls[..count.to_u64()]))
+}
+
+// An unknown program counts as a game only after it stays full screen and keeps
+// a 3D engine at least 5% busy for two consecutive samples about 1 s apart.
+@derive(Copy)
+struct Hunch {
+    pid: u32 = 0
+    at: u64 = 0
+    used: i64 = 0
+    hits: u32 = 0
+}
+
+fn hunch_step(mut h: Hunch, pid: u32, used: i64, now: u64) -> bool {
+    if h.pid != pid || used < h.used || used < 0 {
+        h = Hunch { pid, at: now, used }
+        return false
+    }
+    let elapsed = since(now, h.at)
+    if elapsed < 900000 { return h.hits >= 2 }
+    let busy = (used - h.used).to_f64() * 10.0 / elapsed.to_f64()
+    h.hits = if busy >= 5.0 { h.hits + 1 } else { 0u32 }
+    h.at = now
+    h.used = used
+    h.hits >= 2
+}
+
+fn game_hunch(mut h: Hunch, g: Game, now: u64) -> bool needs { GameHost } {
+    if GameHost.immersive(g.hwnd) == 0 { h = Hunch {}; return false }
+    hunch_step(mut h, g.pid, GameHost.gpu_time(g.pid), now)
 }
 
 fn game_larger(a: Game, b: Game) -> bool {

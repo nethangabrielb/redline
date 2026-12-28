@@ -84,6 +84,12 @@ pub extern service Shell {
     fn key_state(key: i32) -> i16 = "GetKeyState"
     fn set_wide(root: u64, @ptr sub: [u16], @ptr value: [u16], kind: u32, @ptr bytes: [u16], size: u32) -> i32 = "RegSetKeyValueW"
     fn del_reg(root: u64, @ptr sub: [u16], @ptr value: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn access() -> u32 = "rl_access_state"
+    fn elevated() -> i32 = "rl_access_elevated"
+    fn request(owner: u64) -> u32 = "rl_access_request"
+    fn grant() -> u32 = "rl_access_grant"
+    fn takeover(w: u64) -> i32 = "rl_access_takeover"
+    fn allow(w: u64, message: u32) = "rl_access_allow"
     fn alert(w: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
 }
 
@@ -248,11 +254,12 @@ pub fn tray_begin(report: i64) -> Tray needs { Shell } {
     let _ = Shell.dpi(-4)
     let lock = Shell.lock(0, 0, c"Local\\Redline.Monitor.1")
     let err = Shell.error()
-    if lock == 0 { shell_alert("Could not create the Redline instance lock ($err)."); return Tray {} }
-    if err == 183 {
-        let existing = Shell.find(c"Static", c"Redline.Tray.1")
+    if lock == 0 && err != 5 { shell_alert("Could not create the Redline instance lock ($err)."); return Tray {} }
+    // Error 5: the running copy is elevated and this one is not.
+    let existing = if err == 183 || err == 5 { Shell.find(c"Static", c"Redline.Tray.1") } else { 0u64 }
+    if (err == 183 || err == 5) && (lock == 0 || existing == 0 || Shell.takeover(existing) == 0) {
         if existing != 0 { let _ = Shell.post(existing, 0x8033, std.num.max(report, 0i64).to_u64(), 0) }
-        let _ = Shell.unlock(lock)
+        if lock != 0 { let _ = Shell.unlock(lock) }
         return Tray {}
     }
     let hwnd = Shell.create(0x80, c"Static", c"Redline.Tray.1", 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -266,6 +273,11 @@ pub fn tray_begin(report: i64) -> Tray needs { Shell } {
         tray_stop(move t)
         shell_alert("Windows could not initialize the Redline tray icon ($code). Start Redline again from the Start menu.")
         return Tray {}
+    }
+    if Shell.elevated() != 0 {
+        Shell.allow(hwnd, 0x8031)
+        Shell.allow(hwnd, 0x8033)
+        Shell.allow(hwnd, Shell.taskbar(c"TaskbarCreated"))
     }
     t.event_hook = Shell.hook(3, 3, 0, Shell.focus_proc(), 0, 0, 0)
     t

@@ -74,6 +74,9 @@ const CHOOSE_AUTO: u32 = 91
 const REFRESH_GAMES: u32 = 92
 const CLOSE_CHOOSER: u32 = 93
 const QUIT_APP: u32 = 94
+const ENABLE_FPS: u32 = 95
+const NOT_A_GAME: u32 = 96
+const RESET_IGNORED: u32 = 97
 
 @derive(Copy)
 struct Intent {
@@ -115,6 +118,8 @@ struct Desk {
     game: Game = Game {}
     manual: bool = false
     manual_name: str = ""
+    ignored: Vec<str> = []
+    access: u32 = 0 // 0 allowed, 1 needs permission, 2 allowed after sign-in
     focused: bool = false
     visible: bool = false
     recording: bool = false
@@ -150,6 +155,30 @@ struct Desk {
     commands: Vec<Intent> = []
 }
 
+fn is_ignored(d: Desk, name: str) -> bool {
+    for i in 0u64..d.ignored.len() { if d.ignored[i] == name { return true } }
+    false
+}
+
+// "|" cannot occur in a Windows file name.
+fn ignored_save(d: Desk) -> str {
+    let text = ""
+    for i in 0u64..d.ignored.len() {
+        if i > 0 { text.push("|") }
+        text.push(d.ignored[i])
+    }
+    text
+}
+
+fn ignored_load(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = std.text.split(text, "|")
+    for i in 0u64..parts.len() { if parts[i].len > 0 && out.len() < 64 { out.push(parts[i].clone()) } }
+    move out
+}
+
+fn needs_access(d: Desk) -> bool { d.access != 0 || d.denied == 5 }
+
 fn prefs_key(name: str) -> str { if name.len == 0 { "overlay" } else { "overlay/$name" } }
 
 fn clamped(value: u32, delta: i64, lo: i64, hi: i64) -> u32 {
@@ -184,18 +213,19 @@ fn page_name(page: u32) -> str {
 
 fn capture_text(d: Desk) -> str {
     if d.game.pid == 0 { return "No active game" }
-    if d.denied == 5 { return "Capture access denied" }
+    if d.denied == 5 { return "FPS needs permission" }
     if d.interrupted { return "Capture interrupted" }
     if d.denied != 0 { return "Capture unavailable" }
     if d.saving { return "Saving benchmark" }
     if d.recording { return "Recording benchmark" }
     if !d.started { return "Starting capture" }
+    if d.readings.frozen { return "Game is loading or paused" }
     if d.readings.fps == 0.0 { return "Waiting for frames" }
     if !d.focused { "Monitoring in background" } else { "Monitoring" }
 }
 
 fn status_help(code: u32) -> str {
-    if code == 5 { return "ETW needs Performance Log Users or administrator access. Ask an administrator to grant access, sign out and in, then retry." }
+    if code == 5 { return "Windows blocks FPS readings until you allow them. Click Enable FPS, then choose Yes." }
     if code == 183 { return "Windows reported a trace name conflict. Retry capture. Redline never stops another monitor's trace." }
     if code == 1450 { return "Windows has no trace slots available. Close an unused tracing tool, then retry." }
     "PresentMon returned Windows error $code. Confirm the selected game is running, then retry capture."
@@ -234,9 +264,9 @@ fn inspect_trace(mut t: Timeline, m: Intent) {
     let n = t.frames.len()
     if n == 0 { return }
     if m.action == INSPECT {
-        let bin = std.num.min(191u64, m.item)
-        let first = bin * n / 192
-        t.selected = peak(t.frames, first, std.num.max(first + 1, (bin + 1) * n / 192))
+        let trace = trace_fit(t.frames)
+        let bin = std.num.min(TRACE_SLOTS - 1, m.item)
+        t.selected = trace_pick(trace, t.frames, (bin * 2 + 1) * trace.slots.len() / (TRACE_SLOTS * 2))
     } else if m.action == WORST { t.selected = peak(t.frames, 0, n) }
     else if m.action == STEP { t.selected = clamped(t.selected.to_u32(), m.delta, 0, n.to_i64() - 1).to_u64() }
     else if m.action == SPIKE_NEXT {

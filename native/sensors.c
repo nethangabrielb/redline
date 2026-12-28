@@ -121,3 +121,47 @@ int rl_sensor_adlx_current(Adlx *service, Adlx *gpu, Adlx **metrics) {
 }
 int rl_sensor_adlx_double(Adlx *metrics, unsigned slot, double *out) { return ADLX(metrics, slot, double *)(metrics, out); }
 int rl_sensor_adlx_int(Adlx *metrics, unsigned slot, int *out) { return ADLX(metrics, slot, int *)(metrics, out); }
+
+// A borderless window covering its whole monitor. Maximized apps keep a caption.
+int rl_game_immersive(uint64_t window) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    RECT r;
+    MONITORINFO m = {sizeof m};
+    if ((GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION || !GetWindowRect(hwnd, &r) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &m)) return 0;
+    return r.left <= m.rcMonitor.left && r.top <= m.rcMonitor.top &&
+        r.right >= m.rcMonitor.right && r.bottom >= m.rcMonitor.bottom;
+}
+
+// Time one process has spent on 3D engines, in 100 ns units, or -1. Video
+// decode engines are excluded so a film does not look like a game.
+int64_t rl_game_gpu_time(uint32_t pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!process) process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return -1;
+    D3DKMT_ADAPTERINFO adapters[16];
+    D3DKMT_ENUMADAPTERS2 e = {.NumAdapters = 16, .pAdapters = adapters};
+    int64_t total = -1;
+    if (D3DKMTEnumAdapters2(&e) >= 0) {
+        for (ULONG i = 0; i < e.NumAdapters; ++i) {
+            ULONG nodes = 0, segments = 0;
+            uint64_t id = (uint32_t)adapters[i].AdapterLuid.LowPart | (uint64_t)(uint32_t)adapters[i].AdapterLuid.HighPart << 32;
+            if (rl_sensor_counts(id, &nodes, &segments)) {
+                for (ULONG n = 0; n < nodes; ++n) {
+                    D3DKMT_NODEMETADATA meta = {.NodeOrdinalAndAdapterIndex = n};
+                    if (!sensor_info(adapters[i].hAdapter, KMTQAITYPE_NODEMETADATA, &meta, sizeof meta) ||
+                        meta.NodeData.EngineType != DXGK_ENGINE_TYPE_3D) continue;
+                    D3DKMT_QUERYSTATISTICS q = {.Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+                        .AdapterLuid = adapters[i].AdapterLuid, .hProcess = process, .QueryProcessNode.NodeId = n};
+                    if (D3DKMTQueryStatistics(&q) < 0) continue;
+                    if (total < 0) total = 0;
+                    total += q.QueryResult.ProcessNodeInformation.RunningTime.QuadPart;
+                }
+            }
+            D3DKMT_CLOSEADAPTER close = {adapters[i].hAdapter};
+            D3DKMTCloseAdapter(&close);
+        }
+    }
+    CloseHandle(process);
+    return total;
+}

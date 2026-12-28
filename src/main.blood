@@ -4,6 +4,7 @@ priv struct LaunchArgs {
     tray_only: bool = false
     report_id: i64 = 0
     db_override: str = ""
+    grant: bool = false
 }
 
 priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
@@ -16,6 +17,7 @@ priv fn parse_args_from(args: [str]) -> LaunchArgs {
     while i < args.len {
         let a = args[i]
         if a == "--tray" { out.tray_only = true }
+        else if a == "--grant-capture" { out.grant = true; i += 1 }
         else if (a == "--report" || a == "--open-report") && i + 1 < args.len {
             i += 1
             out.report_id = parse_i64_or(args[i], 0)
@@ -119,6 +121,7 @@ priv fn handle_tray_cmd(cmd: u32, rep_id: i64, mut c: Controller, mut tray: Tray
                 let pick_g = Game { hwnd: g.hwnd, pid: g.pid, born: g.born, name: g.name.clone(), width: g.width, height: g.height }
                 c.desk.manual_name = g.name.clone()
                 if c.db.ok { let _ = db_put(c.db, "manual_game", g.name) }
+                ctrl_unignore(mut c, g.name)
                 c.desk.focused = game_focused(pick_g)
                 ctrl_set_target(mut c, move pick_g, true, commands, requests)
             }
@@ -130,6 +133,11 @@ priv fn handle_tray_cmd(cmd: u32, rep_id: i64, mut c: Controller, mut tray: Tray
 
 priv fn run_app(launch: LaunchArgs) -> u8
     needs { Shell, Sql, GameHost, LayerHost, TimerHost, PresentHost, SensorHost, ui.WindowHost, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.Unsafe } {
+    let granted = if launch.grant { Shell.grant() } else { 0u32 }
+    if granted == 1 {
+        shell_alert("FPS access is saved for your account. Sign out of Windows and back in, then open Redline.")
+        return 0u8
+    }
     let tray = tray_begin(launch.report_id)
     if tray.hwnd == 0 { return 0u8 }
 
@@ -152,6 +160,8 @@ priv fn run_app(launch: LaunchArgs) -> u8
         c.desk.style = c.desk.global
         c.desk.preview = c.desk.global
         c.desk.manual_name = db_get(db, "manual_game")
+        c.desk.ignored = ignored_load(db_get(db, "ignored_games"))
+        c.desk.visible = db_get(db, "overlay_visible") != "0"
         if c.desk.prefs.retention > 0 {
             let cutoff = epoch() - c.desk.prefs.retention.to_i64() * 86400
             let _ = report_prune(db, cutoff)
@@ -159,6 +169,13 @@ priv fn run_app(launch: LaunchArgs) -> u8
     } else {
         let err = db_error(db)
         c.desk.db_error = if err.len > 0 { err } else { dir_err }
+        c.desk.visible = true
+    }
+    c.desk.access = Shell.access()
+    if launch.grant {
+        c.desk.alert = granted != 0
+        c.desk.toast = if granted == 0 { "FPS is on. After your next Windows sign-in it works without administrator access." }
+            else { "FPS works now, but Windows could not save the permission (error $granted)." }
     }
     c.db = move db
 
@@ -215,7 +232,7 @@ priv fn run_app(launch: LaunchArgs) -> u8
                 }
             } else {
                 let wait_ms = if c.desk.game.pid == 0 {
-                    0xffffffffu32
+                    1000u32
                 } else if c.desk.visible && c.desk.focused {
                     if c.cached_overlay.graph { 67u32 } else { 250u32 }
                 } else {
@@ -233,7 +250,7 @@ priv fn run_app(launch: LaunchArgs) -> u8
             if c.quit { break }
 
             now = monotonic(hz)
-            if c.desk.game.pid != 0 && since(now, c.last_game_check) >= 500000 {
+            if since(now, c.last_game_check) >= (if c.desk.game.pid != 0 { 500000u64 } else { 1000000u64 }) {
                 c.last_game_check = now
                 ctrl_check_game(mut c, commands, requests)
             }

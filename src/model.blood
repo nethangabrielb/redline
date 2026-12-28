@@ -35,6 +35,7 @@ pub struct Profile {
 // A bounded, UI-owned view. No scheduler, dashboard or OS types in capture.
 pub struct Readings {
     fps: f64 = 0.0
+    frozen: bool = false // measured: the game presented nothing for over 1 s
     ms: f64 = 0.0
     stats: Summary = Summary {}
     bench: Summary = Summary {}

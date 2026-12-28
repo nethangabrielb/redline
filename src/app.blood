@@ -28,6 +28,7 @@ struct Controller {
     cap_w: u32 = 0
     cap_h: u32 = 0
     layer_warned: bool = false
+    hunch: Hunch = Hunch {}
 }
 
 priv fn active_has_graph(style: Profile) -> bool {
@@ -183,6 +184,7 @@ priv fn ctrl_set_target(mut c: Controller, move next: Game, manual: bool, comman
     c.desk.origin = 0
     c.desk.frozen = Timeline {}
     c.desk.readings.fps = 0.0
+    c.desk.readings.frozen = false
     c.desk.readings.ms = 0.0
     c.desk.readings.stats = Summary {}
     c.desk.readings.bench = Summary {}
@@ -222,6 +224,35 @@ priv fn ctrl_set_target(mut c: Controller, move next: Game, manual: bool, comman
     c.overlay_dirty = true
 }
 
+// Adopt the foreground window when it is a game. An explicit choice or a
+// recording keeps its target until that game closes or recording ends.
+priv fn ctrl_consider(mut c: Controller, commands: std.sync.Channel<Control>,
+    requests: std.sync.Channel<ProbeRequest>) needs { GameHost, Sql, TimerHost, LayerHost } {
+    if c.desk.game.pid != 0 && (c.desk.manual || c.desk.recording || c.desk.saving) { return }
+    let fg = game_foreground()
+    if fg.pid == 0 || fg.pid == c.desk.game.pid || is_ignored(c.desk, fg.name) { return }
+    let known = c.desk.manual_name.len > 0 && fg.name == c.desk.manual_name
+    let kind = if known { IS_GAME } else { game_kind(fg) }
+    if kind == IS_GAME || (kind == MAYBE_GAME && game_hunch(mut c.hunch, fg, monotonic(c.hz))) {
+        c.hunch = Hunch {}
+        c.desk.focused = true
+        ctrl_set_target(mut c, move fg, false, commands, requests)
+    }
+}
+
+fn ctrl_unignore(mut c: Controller, name: str) needs { Sql } {
+    if !is_ignored(c.desk, name) { return }
+    let kept: Vec<str> = []
+    for i in 0u64..c.desk.ignored.len() { if c.desk.ignored[i] != name { kept.push(c.desk.ignored[i].clone()) } }
+    c.desk.ignored = move kept
+    if c.db.ok { let _ = db_put(c.db, "ignored_games", ignored_save(c.desk)) }
+}
+
+// Last capture outcome, kept locally so a blank FPS can be explained later.
+priv fn ctrl_note(c: Controller, key: str, text: str) needs { Sql, Shell, TimerHost } {
+    if c.db.ok { let _ = db_put(c.db, "diag/$key", "${epoch()} ${c.desk.game.name} admin=${Shell.elevated()} access=${c.desk.access} $text") }
+}
+
 priv fn ctrl_check_game(mut c: Controller, commands: std.sync.Channel<Control>,
     requests: std.sync.Channel<ProbeRequest>) needs { GameHost, Sql, TimerHost, LayerHost } {
     if c.desk.game.pid != 0 {
@@ -233,6 +264,8 @@ priv fn ctrl_check_game(mut c: Controller, commands: std.sync.Channel<Control>,
             let was_focused = c.desk.focused
             let now_focused = game_focused(c.desk.game)
             c.desk.focused = now_focused
+            if !now_focused { ctrl_consider(mut c, commands, requests) }
+            if c.desk.focused && !now_focused { return }
             if was_focused != now_focused {
                 if !now_focused { layer_hide(mut c.layer) }
                 let _ = commands.try_send(Control { op: FOCUS, generation: c.generation, at: monotonic(c.hz) })
@@ -245,14 +278,7 @@ priv fn ctrl_check_game(mut c: Controller, commands: std.sync.Channel<Control>,
             return
         }
     }
-    // No active game: check foreground window for automatic game candidate or remembered manual exe.
-    let fg = game_foreground()
-    if fg.pid == 0 { return }
-    let matches_manual = c.desk.manual_name.len > 0 && fg.name == c.desk.manual_name
-    if matches_manual || game_candidate(fg) {
-        c.desk.focused = true
-        ctrl_set_target(mut c, move fg, matches_manual, commands, requests)
-    }
+    ctrl_consider(mut c, commands, requests)
 }
 
 priv fn ctrl_hotkey(mut c: Controller, action: u32, commands: std.sync.Channel<Control>,
@@ -260,6 +286,7 @@ priv fn ctrl_hotkey(mut c: Controller, action: u32, commands: std.sync.Channel<C
     if action == 1 {
         c.desk.visible = !c.desk.visible
         if !c.desk.visible { layer_hide(mut c.layer) }
+        if c.db.ok { let _ = db_put(c.db, "overlay_visible", if c.desk.visible { "1" } else { "0" }) }
         c.overlay_dirty = true
         c.ui_dirty = true
         ctrl_sync_capture(mut c, commands)
@@ -288,7 +315,7 @@ priv fn ctrl_hotkey(mut c: Controller, action: u32, commands: std.sync.Channel<C
 }
 
 priv fn ctrl_drain_signals(mut c: Controller, tray: Tray, events: std.sync.Channel<Signal>,
-    requests: std.sync.Channel<ProbeRequest>) needs { Sql, Shell } {
+    requests: std.sync.Channel<ProbeRequest>) needs { Sql, Shell, TimerHost } {
     while true {
         match events.try_recv() {
             Result.Ok { value } => {
@@ -299,6 +326,7 @@ priv fn ctrl_drain_signals(mut c: Controller, tray: Tray, events: std.sync.Chann
                 }
                 match sig.kind {
                     TRACE_STARTED => {
+                        ctrl_note(c, "started", "")
                         c.desk.started = true
                         c.desk.denied = 0
                         c.desk.interrupted = false
@@ -309,11 +337,11 @@ priv fn ctrl_drain_signals(mut c: Controller, tray: Tray, events: std.sync.Chann
                         c.desk.interrupted = sig.interrupted
                         c.desk.recording = false
                         c.desk.saving = false
-                        c.desk.toast = status_help(sig.code)
-                        c.desk.alert = true
-                        if !c.dash_open { tray_notice(tray, if sig.code == 5 { "ETW capture access denied. Open Redline for recovery instructions." } else { "Capture stopped (Windows error ${sig.code})." }) }
+                        ctrl_note(c, "failed", "error=${sig.code}")
+                        if !c.dash_open { tray_notice(tray, if sig.code == 5 { "FPS needs one-time permission. Open Redline and click Enable FPS." } else { "Capture stopped (Windows error ${sig.code})." }) }
                     },
                     FIRST_FRAME => {
+                        ctrl_note(c, "first_frame", "")
                         c.desk.started = true
                         c.desk.denied = 0
                     },
@@ -391,6 +419,7 @@ priv fn ctrl_drain_data(mut c: Controller, snapshots: std.sync.Channel<Snapshot>
                 if s.generation != c.generation { continue }
                 c.desk.origin = s.origin
                 c.desk.readings.fps = s.fps
+                c.desk.readings.frozen = s.frozen
                 c.desk.readings.ms = s.ms
                 c.desk.readings.duration = s.duration
                 c.desk.readings.elapsed = s.elapsed
@@ -447,6 +476,7 @@ priv fn ctrl_paint_overlay(mut c: Controller, tray: Tray, now: u64) needs { Laye
     let text_due = c.overlay_dirty || since(now, c.last_text_paint) >= 250000
     if text_due {
         c.cached_overlay = overlay_content(c.desk.style, c.desk.readings)
+        if needs_access(c.desk) { c.cached_overlay.lines.push("FPS off: open Redline to enable") }
         c.last_text_paint = now
     }
     let graph_due = c.cached_overlay.graph && since(now, c.last_graph_paint) >= 67000
@@ -533,12 +563,41 @@ priv fn ctrl_apply_intent(mut c: Controller, m: Intent, mut tray: Tray,
                 let pick_g = Game { hwnd: g.hwnd, pid: g.pid, born: g.born, name: g.name.clone(), width: g.width, height: g.height }
                 c.desk.manual_name = g.name.clone()
                 if c.db.ok { let _ = db_put(c.db, "manual_game", g.name) }
+                ctrl_unignore(mut c, g.name)
                 c.desk.choosing = false
                 c.desk.focused = game_focused(pick_g)
                 ctrl_set_target(mut c, move pick_g, true, commands, requests)
                 c.desk.toast = "Monitoring ${c.desk.game.name} (PID ${c.desk.game.pid})."
                 c.desk.alert = false
             }
+        },
+        ENABLE_FPS => {
+            let code = Shell.request(tray.hwnd)
+            c.desk.alert = code != 0
+            c.desk.toast = if code == 0 { "Restarting Redline with FPS enabled..." }
+                else if code == 1223 { "Permission was not given, so FPS stays off. Everything else keeps working." }
+                else { "Windows could not open the permission prompt (error $code)." }
+        },
+        NOT_A_GAME => {
+            if c.desk.game.pid != 0 && !c.desk.recording && !c.desk.saving {
+                let name = c.desk.game.name.clone()
+                if !is_ignored(c.desk, name) { c.desk.ignored.push(name.clone()) }
+                if c.db.ok { let _ = db_put(c.db, "ignored_games", ignored_save(c.desk)) }
+                if c.desk.manual_name == name {
+                    c.desk.manual_name = ""
+                    if c.db.ok { let _ = db_put(c.db, "manual_game", "") }
+                }
+                c.desk.focused = false
+                ctrl_set_target(mut c, Game {}, false, commands, requests)
+                c.desk.toast = "$name will be ignored from now on. Undo this in Settings."
+                c.desk.alert = false
+            }
+        },
+        RESET_IGNORED => {
+            c.desk.ignored = []
+            if c.db.ok { let _ = db_put(c.db, "ignored_games", "") }
+            c.desk.toast = "Cleared the list of ignored apps."
+            c.desk.alert = false
         },
         FORGET_GAME => {
             c.desk.manual_name = ""

@@ -166,7 +166,8 @@ priv fn timeline_inspect_panel(mut v: ui.View<Intent>, key: str, frames: [Frame]
     let well = st_well(mut v)
     let sm_btn = st_btn_sm(mut v, false)
     let sm_act = st_btn_sm(mut v, true)
-    let peak = timeline_peak_us(frames)
+    let top = trace_ceiling(frames)
+    let worst = if frames.len() > 0 { frames[peak(frames, 0, frames.len())].dt_us } else { 0u64 }
 
     v.col(key, ui.Box { style: pnl, gap: 10.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
@@ -178,7 +179,7 @@ priv fn timeline_inspect_panel(mut v: ui.View<Intent>, key: str, frames: [Frame]
                 let span_note = if frames.len() > 0 {
                     let first_t = frames[0].at_us
                     let last_t = frames[frames.len() - 1].at_us
-                    "Frames ${offset + 1}..${offset + frames.len()} of ${std.num.max(total, frames.len())} (${fixed(first_t.to_f64() / 1000000.0, 2)}s–${fixed(last_t.to_f64() / 1000000.0, 2)}s)  •  Ceiling ${fixed(peak.to_f64() / 1000.0, 1)} ms  •  Click or Left/Right/W/N"
+                    "Frames ${offset + 1}..${offset + frames.len()} of ${std.num.max(total, frames.len())} (${fixed(first_t.to_f64() / 1000000.0, 2)}s–${fixed(last_t.to_f64() / 1000000.0, 2)}s)  •  Slowest ${fixed(worst.to_f64() / 1000.0, 1)} ms  •  Click or Left/Right/W/N"
                 } else {
                     "No frame intervals captured yet. Launch or focus a game to begin measuring Present intervals."
                 }
@@ -201,8 +202,8 @@ priv fn timeline_inspect_panel(mut v: ui.View<Intent>, key: str, frames: [Frame]
         let plot_w = std.num.max(420.0, v.vp().w - 260.0)
         v.col("plot_wrap", ui.Box { style: well, gap: 4.0 }) { mut v =>
             v.row("axis", ui.Box { justify: .SpaceBetween }) { mut v =>
-                v.text("hi", "${fixed(peak.to_f64() / 1000.0, 1)} ms", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
-                v.text("refs", "Gridlines: 8.3 ms (120 FPS)  •  16.7 ms (60 FPS)  •  33.3 ms (30 FPS)   |   Amber: Gap/Loss   Red: Stutter v1", st_label(mut v, 10.5, col_muted(), ui.FACE_REGULAR))
+                v.text("hi", "${fixed(top.to_f64() / 1000.0, 0)} ms", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                v.text("refs", "Lower is smoother   |   Lines: 120, 60 and 30 FPS   |   Red: stutter   Amber: missing data", st_label(mut v, 10.5, col_muted(), ui.FACE_REGULAR))
             }
             v.col("hit_area", ui.Box { gap: 2.0 }) { mut v =>
                 v.canvas("trace", ui.Size { w: plot_w, h: 168.0 }) { mut c, _ =>
@@ -273,7 +274,7 @@ priv fn draw_rail(d: Desk, mut v: ui.View<Intent>) {
     let rail_st = v.style(ui.Style { bg: .Some(col_rail()), border_w: 1.0, border: .Some(col_border()), pad: ui.Insets.xy(10.0, 12.0) })
     let brand_st = st_label(mut v, 15.0, col_ink(), ui.FACE_BOLD)
     let ver_st = st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO)
-    let dot_col = if d.recording { col_red() } else if d.denied != 0 || d.interrupted { col_warn() } else if d.game.pid != 0 && d.started { col_ok() } else { col_muted() }
+    let dot_col = if d.recording { col_red() } else if d.denied != 0 || d.access != 0 || d.interrupted { col_warn() } else if d.game.pid != 0 && d.started { col_ok() } else { col_muted() }
 
     v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 196.0 }, h: .Fill, justify: .SpaceBetween }) { mut v =>
         v.col("top", ui.Box { gap: 12.0 }) { mut v =>
@@ -325,11 +326,20 @@ priv fn draw_rail(d: Desk, mut v: ui.View<Intent>) {
 }
 
 priv fn draw_banners(d: Desk, mut v: ui.View<Intent>) {
-    if d.denied != 0 {
+    if needs_access(d) {
+        let st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
+        v.row("b_access", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.col("m", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("h", if d.access == 2 { "FPS turns on after your next Windows sign-in" } else { "One step left to show FPS" }, st_label(mut v, 12.5, col_warn(), ui.FACE_SEMIBOLD))
+                v.text("p", if d.access == 2 { "Permission is saved. To play before then, restart Redline as administrator." } else { status_help(5) }, st_label(mut v, 11.5, col_ink(), ui.FACE_REGULAR))
+            }
+            v.button_styled("enable", if d.access == 2 { "Restart as Admin" } else { "Enable FPS" }, st_btn(mut v, true, false), intent(ENABLE_FPS))
+        }
+    } else if d.denied != 0 {
         let st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
         v.row("b_denied", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
             v.col("m", ui.Box { gap: 2.0 }) { mut v =>
-                v.text("h", if d.denied == 5 { "ETW Capture Permission Required (Win32 Error 5)" } else { "Capture Unavailable (Win32 Error ${d.denied})" }, st_label(mut v, 12.5, col_warn(), ui.FACE_SEMIBOLD))
+                v.text("h", "Capture Unavailable (Win32 Error ${d.denied})", st_label(mut v, 12.5, col_warn(), ui.FACE_SEMIBOLD))
                 v.text("p", status_help(d.denied), st_label(mut v, 11.5, col_ink(), ui.FACE_REGULAR))
             }
             v.button_styled("retry", "Retry Capture", st_btn(mut v, false, false), intent(RETRY_CAPTURE))
@@ -376,7 +386,7 @@ priv fn draw_overview(d: Desk, mut v: ui.View<Intent>) {
     // Hero telemetry strip
     v.row("hero", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
         v.row("fps_block", ui.Box { w: .Hug, align: .Baseline, gap: 12.0 }) { mut v =>
-            let fps_str = if r.fps > 0.0 { fixed(r.fps, 0) } else { "—" }
+            let fps_str = if r.fps > 0.0 { fixed(r.fps, 0) } else if r.frozen { "0" } else { "—" }
             v.text("fps_val", fps_str, st_num(mut v, 44.0, if r.fps > 0.0 { col_ink() } else { col_muted() }, ui.FACE_TABULAR_MONO))
             v.col("fps_meta", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                 v.text("unit", "PRESENT FPS", st_label(mut v, 11.0, col_red(), ui.FACE_BOLD))
@@ -386,12 +396,17 @@ priv fn draw_overview(d: Desk, mut v: ui.View<Intent>) {
         }
         v.col("game_block", ui.Box { w: .Hug, align: .End, gap: 6.0 }) { mut v =>
             let res = if d.game.width > 0 && d.game.height > 0 { "${d.game.width} × ${d.game.height}" } else { "Resolution pending" }
-            let gtitle = if d.game.pid != 0 { "${d.game.name}  (PID ${d.game.pid})" } else { "Waiting for a game..." }
+            let gtitle = if d.game.pid != 0 { "${d.game.name}  (PID ${d.game.pid})" } else { "Open a game and it will appear here" }
             v.text("gt", gtitle, st_label(mut v, 13.5, col_ink(), ui.FACE_SEMIBOLD))
             v.text("gs", "$res  •  Preset: ${action_label(d.style.preset + 1)}  •  ${if d.recording { "REC ${clock_text(r.elapsed)}" } else { "Session ${clock_text(r.duration)}" }}", st_num(mut v, 11.5, col_sub(), ui.FACE_TABULAR_MONO))
             v.row("q_acts", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 v.button_styled("ov", if d.visible { "Hide Overlay" } else { "Show Overlay" }, st_btn(mut v, false, d.visible), intent(TOGGLE_OVERLAY))
                 v.button_styled("bm", if d.recording { "Stop Benchmark" } else { "Start Benchmark" }, st_btn(mut v, d.recording, false), intent(TOGGLE_BENCH))
+                if d.game.pid != 0 && !d.manual {
+                    v.button_styled("nag", "Not a Game", st_btn(mut v, false, false), intent(NOT_A_GAME))
+                } else if d.game.pid == 0 && !d.prefs.startup {
+                    v.button_styled("boot", "Start with Windows", st_btn(mut v, false, false), intent(AUTOSTART))
+                }
                 v.button_styled("ch", "Select Game", st_btn(mut v, false, false), intent(CHOOSE))
             }
         }
@@ -478,7 +493,7 @@ priv fn draw_live(d: Desk, mut v: ui.View<Intent>) {
             v.text("s", note, st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
         }
         v.row("r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("fps", if r.fps > 0.0 { "${fixed(r.fps, 1)} FPS" } else { "— FPS" }, st_num(mut v, 24.0, col_ink(), ui.FACE_TABULAR_MONO))
+            v.text("fps", if r.fps > 0.0 { "${fixed(r.fps, 1)} FPS" } else if r.frozen { "0 FPS" } else { "— FPS" }, st_num(mut v, 24.0, col_ink(), ui.FACE_TABULAR_MONO))
             v.text("ms", interval_text(r.ms), st_num(mut v, 15.0, col_sub(), ui.FACE_TABULAR_MONO))
         }
     }

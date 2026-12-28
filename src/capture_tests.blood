@@ -67,3 +67,24 @@ test "process restart, a lone timestamp and an empty benchmark never produce fal
     let writes = std.sync.Channel.into_vec(move disk)
     assert writes.len() == 2 && writes[1].run.stats.count == 0
 }
+
+test "late delivery cannot blank FPS, a frozen game reads zero, and a dead trace is unavailable" {
+    let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+    let e = test_engine(44, 8, false)
+    test_feed(mut e, disk, 0, 101)
+    let last = e.seq.last
+    e.clock = last + 5000
+    let live = engine_snapshot(e, last + 5000)
+    assert live.fps == 100.0 && live.ms == 10.0 && !live.frozen
+    // Delivery is 1.5 s behind the wall clock: nothing is known to be missing.
+    let late = engine_snapshot(e, last + 1500000)
+    assert late.fps == 100.0 && late.ms == 10.0 && !late.frozen
+    // Other events moved the clock on, so the game itself stopped.
+    e.clock = last + 1200000
+    let stopped = engine_snapshot(e, last + 1250000)
+    assert stopped.fps == 0.0 && stopped.frozen && stopped.ms == 1200.0
+    // No events at all for three seconds: unavailable, never an invented zero.
+    let dead = engine_snapshot(e, last + 4200000)
+    assert dead.fps == 0.0 && !dead.frozen && dead.ms == 0.0
+    let _ = std.sync.Channel.into_vec(move disk)
+}

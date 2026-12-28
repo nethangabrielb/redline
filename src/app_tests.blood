@@ -373,3 +373,56 @@ test "dashboard renders real D3D12 offscreen frames across all eight screens" {
         }
     }
 }
+
+test "ignored apps persist, drop the target, and picking one again restores it" {
+    provide { Sql, Shell, GameHost, LayerHost, TimerHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let c = Controller { db: db_open(":memory:") }
+        assert c.db.ok
+        c.desk.global = default_profile()
+        c.desk.style = c.desk.global
+        c.desk.game = Game { pid: 10, born: 1, name: "Film.exe", width: 1920, height: 1080 }
+        c.desk.manual_name = "Film.exe"
+        let tray = Tray {}
+        let commands = std.sync.Channel.new<Control>(16)
+        let requests = std.sync.Channel.new<ProbeRequest>(8)
+        ctrl_apply_intent(mut c, intent(NOT_A_GAME), mut tray, commands, requests)
+        assert c.desk.game.pid == 0 && is_ignored(c.desk, "Film.exe") && c.desk.manual_name == ""
+        assert ignored_load(db_get(c.db, "ignored_games")).len() == 1
+        ctrl_unignore(mut c, "Film.exe")
+        assert !is_ignored(c.desk, "Film.exe") && ignored_load(db_get(c.db, "ignored_games")).len() == 0
+
+        // The overlay choice survives a restart
+        c.desk.visible = true
+        ctrl_apply_intent(mut c, intent(TOGGLE_OVERLAY), mut tray, commands, requests)
+        assert !c.desk.visible && db_get(c.db, "overlay_visible") == "0"
+        ctrl_apply_intent(mut c, intent(TOGGLE_OVERLAY), mut tray, commands, requests)
+        assert db_get(c.db, "overlay_visible") == "1"
+        db_close(move c.db)
+        let _ = std.sync.Channel.into_vec<Control>(move commands)
+        let _ = std.sync.Channel.into_vec<ProbeRequest>(move requests)
+    }
+}
+
+test "a denied capture shows one warning and clears when capture starts" {
+    provide { Sql, Shell, TimerHost, std.sys.SystemEnv } {
+        let c = Controller {}
+        c.dash_open = true
+        c.desk.game = Game { pid: 10, born: 1, name: "Quest.exe" }
+        let events = std.sync.Channel.new<Signal>(8)
+        let requests = std.sync.Channel.new<ProbeRequest>(8)
+        let _ = events.try_send(Signal { kind: TRACE_FAILED, code: 5, pid: 10 })
+        ctrl_drain_signals(mut c, Tray {}, events, requests)
+        assert needs_access(c.desk) && c.desk.toast == ""
+        let _ = events.try_send(Signal { kind: TRACE_STARTED, pid: 10 })
+        ctrl_drain_signals(mut c, Tray {}, events, requests)
+        assert !needs_access(c.desk) && c.desk.started
+        let _ = std.sync.Channel.into_vec<Signal>(move events)
+        let _ = std.sync.Channel.into_vec<ProbeRequest>(move requests)
+    }
+}
+
+test "the elevated relaunch argument is recognised without swallowing others" {
+    let a = parse_args_from(["--grant-capture", "S-1-5-21-1", "--tray"])
+    assert a.grant && a.tray_only
+    assert !parse_args_from(["--tray"]).grant
+}

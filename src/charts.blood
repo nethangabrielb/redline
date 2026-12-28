@@ -28,15 +28,6 @@ priv fn col_warn_soft() -> ui.Color { c_rgb(0xe5a93c, 0.14) }
 priv fn col_blue() -> ui.Color { c_rgb(0x5b9bf8, 1.0) }
 priv fn col_grid() -> ui.Color { c_rgb(0x232934, 1.0) }
 
-priv fn timeline_peak_us(frames: [Frame]) -> u64 {
-    let hi = 33333u64
-    for f in frames {
-        if (f.flags & (GAP | LOST)) == 0 && f.dt_us > hi { hi = f.dt_us }
-    }
-    // Add 10% headroom above the real maximum so spikes never touch the top edge.
-    hi + hi / 10
-}
-
 priv fn chart_y(dt_us: u64, peak_us: u64, h: f32) -> f32 {
     let frac = if peak_us == 0 { 0.0 } else { dt_us.to_f64() / peak_us.to_f64() }
     let clamped = std.num.min(1.0, std.num.max(0.0, frac)).to_f32()
@@ -44,76 +35,54 @@ priv fn chart_y(dt_us: u64, peak_us: u64, h: f32) -> f32 {
     (h - pad) - clamped * (h - pad * 2.0)
 }
 
-// Primary interactive frame-time plot: buckets into at most 192 horizontal bins
-// using each bin's peak valid frame time so stutters are never averaged away.
-// Stays comfortably below Blood UI's 256-stroke per-canvas limit.
+priv fn slot_x(i: u64, n: u64, w: f32) -> f32 {
+    if n <= 1 { w * 0.5 } else { (i.to_f32() / (n - 1).to_f32()) * (w - 8.0) + 4.0 }
+}
+
+// Primary interactive frame-time plot: one line of slot means, plus a red bar
+// up to the real peak of each counted stutter, so none is averaged away.
+// Stays below Blood UI's 256-stroke per-canvas limit.
 fn paint_timeline(frames: [Frame], selected: u64, pinned: bool, mut c: ui.canvas.Ctx) {
     let w = c.bounds.w
     let h = c.bounds.h
     if w < 16.0 || h < 24.0 { return }
-    let peak = timeline_peak_us(frames)
-
+    let top = trace_ceiling(frames)
     let grid = ui.canvas.StrokeStyle { width: 1.0, ink: col_grid() }
     for ref_us in [8333u64, 16667u64, 33333u64] {
-        if ref_us <= peak {
-            let gy = chart_y(ref_us, peak, h)
-            c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), grid)
-        }
+        let gy = chart_y(ref_us, top, h)
+        c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), grid)
     }
-
-    let n = frames.len()
+    let t = trace_fit(frames)
+    let n = t.slots.len()
     if n == 0 { return }
-
-    let bins = std.num.min(192u64, n)
-    let trace = ui.canvas.StrokeStyle { width: 1.6, ink: c_rgb(0xe8ecf3, 0.95), caps: ui.CAP_ROUND }
-    let stutter_trace = ui.canvas.StrokeStyle { width: 2.0, ink: col_red(), caps: ui.CAP_ROUND }
-
-    let has_prev = false
-    let prev_x = 0.0
-    let prev_y = 0.0
-
-    for b in 0u64..bins {
-        let first = b * n / bins
-        let last = std.num.max(first + 1, (b + 1) * n / bins)
-        let max_dt = 0u64
-        let has_valid = false
-        let has_gap = false
-        let has_stutter = false
-        let prev_f = if first > 0 { frames[first - 1] } else { Frame {} }
-        for i in first..last {
-            let f = frames[i]
-            if layer_break(prev_f, f) {
-                has_gap = true
-            } else {
-                has_valid = true
-                if f.dt_us > max_dt { max_dt = f.dt_us }
-                if (f.flags & (STUTTER | SPIKE)) != 0 { has_stutter = true }
-            }
-            prev_f = f
-        }
-        let x = if bins <= 1 { w * 0.5 } else { (b.to_f32() / (bins - 1).to_f32()) * (w - 8.0) + 4.0 }
-        if !has_valid {
-            has_prev = false
-            continue
-        }
-        let y = chart_y(max_dt, peak, h)
-        if has_prev && !has_gap {
-            c.line(ui.canvas.Pt.new(prev_x, prev_y), ui.canvas.Pt.new(x, y), if has_stutter { stutter_trace } else { trace })
-        } else if !has_prev && bins == 1 {
-            c.line(ui.canvas.Pt.new(x - 3.0, y), ui.canvas.Pt.new(x + 3.0, y), if has_stutter { stutter_trace } else { trace })
-        }
-        prev_x = x
-        prev_y = y
-        has_prev = true
+    let red = ui.canvas.StrokeStyle { width: 2.0, ink: col_red(), caps: ui.CAP_ROUND }
+    let line = ui.canvas.StrokeStyle { width: 1.8, ink: c_rgb(0xe8ecf3, 0.95), caps: ui.CAP_ROUND }
+    let bars = 0u64
+    for i in 0u64..n {
+        let s = t.slots[i]
+        if !s.stutter || bars >= 50 { continue }
+        let x = slot_x(i, n, w)
+        c.line(ui.canvas.Pt.new(x, chart_y(trace_mean(s), top, h)), ui.canvas.Pt.new(x, chart_y(s.peak, top, h)), red)
+        bars += 1
     }
-
-    if pinned && selected < n {
-        let sx = if n <= 1 { w * 0.5 } else { (selected.to_f32() / (n - 1).to_f32()) * (w - 8.0) + 4.0 }
+    for i in 0u64..n {
+        let s = t.slots[i]
+        if s.hits == 0 { continue }
+        let x = slot_x(i, n, w)
+        let y = chart_y(trace_mean(s), top, h)
+        if i > 0 && trace_joined(t.slots[i - 1], s) {
+            c.line(ui.canvas.Pt.new(slot_x(i - 1, n, w), chart_y(trace_mean(t.slots[i - 1]), top, h)), ui.canvas.Pt.new(x, y), line)
+        } else if i + 1 == n || !trace_joined(s, t.slots[i + 1]) {
+            c.line(ui.canvas.Pt.new(x - 1.0, y), ui.canvas.Pt.new(x + 1.0, y), line)
+        }
+    }
+    if pinned && selected < frames.len() {
+        let sf = frames[selected]
+        let sx = slot_x(trace_slot_of(t, sf), n, w)
         let cursor = ui.canvas.StrokeStyle { width: 1.5, ink: c_rgb(0xd9383a, 0.85) }
         c.line(ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(sx, h), cursor)
-        let sf = frames[selected]
         if (sf.flags & (GAP | LOST)) == 0 && sf.dt_us > 0 {
-            let sy = chart_y(sf.dt_us, peak, h)
+            let sy = chart_y(sf.dt_us, top, h)
             let dot = ui.canvas.StrokeStyle { width: 5.0, ink: col_red(), caps: ui.CAP_ROUND }
             c.line(ui.canvas.Pt.new(sx, sy), ui.canvas.Pt.new(sx + 0.1, sy), dot)
         }
@@ -125,36 +94,19 @@ fn paint_timeline(frames: [Frame], selected: u64, pinned: bool, mut c: ui.canvas
 fn paint_markers(frames: [Frame], selected: u64, pinned: bool, mut c: ui.canvas.Ctx) {
     let w = c.bounds.w
     let h = c.bounds.h
-    let n = frames.len()
+    let t = trace_fit(frames)
+    let n = t.slots.len()
     if n == 0 || w < 16.0 || h < 4.0 { return }
-    let bins = std.num.min(192u64, n)
     let gap_st = ui.canvas.StrokeStyle { width: 2.0, ink: col_warn() }
     let stut_st = ui.canvas.StrokeStyle { width: 2.0, ink: col_red() }
-    let drawn = 0u64
-    for b in 0u64..bins {
-        if drawn >= 240 { break }
-        let first = b * n / bins
-        let last = std.num.max(first + 1, (b + 1) * n / bins)
-        let has_gap = false
-        let has_stut = false
-        let prev_f = if first > 0 { frames[first - 1] } else { Frame {} }
-        for i in first..last {
-            let f = frames[i]
-            if layer_break(prev_f, f) { has_gap = true }
-            if (f.flags & STUTTER) != 0 { has_stut = true }
-            prev_f = f
-        }
-        let x = if bins <= 1 { w * 0.5 } else { (b.to_f32() / (bins - 1).to_f32()) * (w - 8.0) + 4.0 }
-        if has_gap {
-            c.line(ui.canvas.Pt.new(x, 1.0), ui.canvas.Pt.new(x, h - 1.0), gap_st)
-            drawn += 1
-        } else if has_stut {
-            c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, h - 2.0), stut_st)
-            drawn += 1
-        }
+    for i in 0u64..n {
+        let s = t.slots[i]
+        let x = slot_x(i, n, w)
+        if s.gap { c.line(ui.canvas.Pt.new(x, 1.0), ui.canvas.Pt.new(x, h - 1.0), gap_st) }
+        else if s.stutter { c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, h - 2.0), stut_st) }
     }
-    if pinned && selected < n {
-        let sx = if n <= 1 { w * 0.5 } else { (selected.to_f32() / (n - 1).to_f32()) * (w - 8.0) + 4.0 }
+    if pinned && selected < frames.len() {
+        let sx = slot_x(trace_slot_of(t, frames[selected]), n, w)
         c.line(ui.canvas.Pt.new(sx, 0.0), ui.canvas.Pt.new(sx, h), ui.canvas.StrokeStyle { width: 2.0, ink: col_ink() })
     }
 }
@@ -250,29 +202,13 @@ fn paint_preview_graph(frames: [Frame], ink_rgb: u32, mut c: ui.canvas.Ctx) {
         c.line(ui.canvas.Pt.new(2.0, h * 0.55), ui.canvas.Pt.new(w - 2.0, h * 0.55), flat)
         return
     }
-    let n = frames.len()
-    let bins = std.num.min(64u64, n)
-    let peak = timeline_peak_us(frames)
-    let has_prev = false
-    let px = 0.0
-    let py = 0.0
-    for b in 0u64..bins {
-        let first = b * n / bins
-        let last = std.num.max(first + 1, (b + 1) * n / bins)
-        let best = 0u64
-        let ok = false
-        let gap = false
-        let pf = if first > 0 { frames[first - 1] } else { Frame {} }
-        for i in first..last {
-            let f = frames[i]
-            if layer_break(pf, f) { gap = true }
-            else { ok = true; if f.dt_us > best { best = f.dt_us } }
-            pf = f
-        }
-        let x = if bins <= 1 { w * 0.5 } else { (b.to_f32() / (bins - 1).to_f32()) * (w - 4.0) + 2.0 }
-        if !ok { has_prev = false; continue }
-        let y = chart_y(best, peak, h)
-        if has_prev && !gap { c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), line_st) }
-        px = x; py = y; has_prev = true
+    let t = trace_live(frames)
+    let top = trace_ceiling(frames)
+    for i in 1u64..t.slots.len() {
+        let a = t.slots[i - 1]
+        let b = t.slots[i]
+        if !trace_joined(a, b) { continue }
+        c.line(ui.canvas.Pt.new(slot_x(i - 1, t.slots.len(), w), chart_y(trace_mean(a), top, h)),
+            ui.canvas.Pt.new(slot_x(i, t.slots.len(), w), chart_y(trace_mean(b), top, h)), line_st)
     }
 }

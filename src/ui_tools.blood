@@ -400,6 +400,9 @@ priv fn draw_options(d: Desk, mut v: ui.View<Intent>) {
             if d.manual_name.len > 0 {
                 v.button_styled("fgt", "Forget Manual Game (${d.manual_name})", st_btn_sm(mut v, false), intent(FORGET_GAME))
             }
+            if d.ignored.len() > 0 {
+                v.button_styled("unign", "Reset Ignored Apps (${d.ignored.len()})", st_btn_sm(mut v, false), intent(RESET_IGNORED))
+            }
         }
     }
 

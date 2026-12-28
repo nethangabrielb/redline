@@ -1,0 +1,75 @@
+namespace redline
+
+priv fn trace_run(n: u64, dt: u64) -> Vec<Frame> {
+    let out = Vec.with_capacity<Frame>(n)
+    for i in 1u64..(n + 1) { out.push(Frame { at_us: i * dt, dt_us: dt, pid: 1, chain: 1 }) }
+    out
+}
+
+test "alternating frame times draw one flat line" {
+    let frames: Vec<Frame> = []
+    let at = 0u64
+    for i in 0u64..600 {
+        let dt = if i % 2 == 0 { 12000u64 } else { 20000u64 }
+        at += dt
+        frames.push(Frame { at_us: at, dt_us: dt, pid: 1, chain: 1 })
+    }
+    let t = trace_live(frames.view_of())
+    assert t.slots.len() == TRACE_LIVE_SLOTS
+    for s in t.slots { assert trace_mean(s) >= 14500 && trace_mean(s) <= 17500 && !s.stutter && !s.gap }
+    assert trace_ceiling(frames.view_of()) == 33333
+}
+
+test "scrolling never reshapes a completed slot" {
+    let frames = trace_run(700, 16000)
+    frames[500].flags = SPIKE | STUTTER
+    let a = trace_live(frames.slice(0, 640))
+    let b = trace_live(frames.slice(0, 660))
+    assert b.first > a.first
+    let shift = b.first - a.first
+    for i in shift..a.slots.len() {
+        assert a.slots[i].sum == b.slots[i - shift].sum && a.slots[i].stutter == b.slots[i - shift].stutter
+    }
+}
+
+test "a stall keeps its peak without flattening the scale, and gaps break the line" {
+    let frames = trace_run(300, 16000)
+    let at = frames[299].at_us + 900000
+    frames.push(Frame { at_us: at, dt_us: 900000, flags: SPIKE | STUTTER, pid: 1, chain: 1 })
+    frames.push(Frame { at_us: at + 50000, flags: GAP, pid: 1, chain: 1 })
+    for i in 1u64..30 { frames.push(Frame { at_us: at + 50000 + i * 16000, dt_us: 16000, pid: 1, chain: 1 }) }
+    assert trace_ceiling(frames.view_of()) == 33333
+    let t = trace_fit(frames.view_of())
+    assert t.slots.len() > 0 && t.slots.len() <= TRACE_SLOTS
+    let peaks = 0u64
+    let gaps = 0u64
+    for s in t.slots {
+        assert s.hits != 0 || s.gap // a long frame fills every slot it covers
+        if s.peak == 900000 { peaks += 1 }
+        if s.gap { gaps += 1 }
+    }
+    assert peaks == 1 && gaps == 1
+    let slot = trace_slot_of(t, frames[300])
+    assert trace_pick(t, frames.view_of(), slot) == 300
+}
+
+test "empty, single and very fast traces stay in bounds" {
+    let none: Vec<Frame> = []
+    assert trace_live(none.view_of()).slots.len() == 0 && trace_fit(none.view_of()).slots.len() == 0
+    let one = trace_run(1, 16000)
+    assert trace_live(one.view_of()).slots.len() == 0 && trace_fit(one.view_of()).slots.len() == 16
+    let fast = trace_run(1600, 125)
+    assert trace_fit(fast.view_of()).slots.len() <= TRACE_SLOTS
+    assert trace_ceiling(trace_run(50, 60000).view_of()) == 100000
+}
+
+test "paired presents draw a clean line without stutter bars" {
+    let frames: Vec<Frame> = []
+    let at = 0u64
+    for i in 0u64..600 {
+        let dt = if i % 2 == 0 { 19000u64 } else { 1000u64 }
+        at += dt
+        frames.push(Frame { at_us: at, dt_us: dt, flags: if i % 2 == 0 { SPIKE } else { 0u32 }, pid: 1, chain: 1 })
+    }
+    for s in trace_live(frames.view_of()).slots { assert !s.stutter && trace_mean(s) >= 8000 && trace_mean(s) <= 13000 }
+}

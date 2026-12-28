@@ -2,7 +2,7 @@ namespace redline
 
 priv fn games_test_match(path: str, cls: str) -> bool {
     let image = std.utf16.utf8_to_utf16(path)
-    game_recognized(mut image, cls)
+    game_classify(mut image, cls) == IS_GAME
 }
 
 test "games expose the image basename, preserving Unicode and original case" {
@@ -46,4 +46,32 @@ test "game selection ranks client pixels independently of monitor placement or o
     assert game_larger(portrait, wide)
     assert !game_larger(wide, portrait)
     assert !game_larger(Game { width: 1080, height: 2560 }, wide)
+}
+
+priv fn games_test_kind(path: str, cls: str) -> u32 {
+    let image = std.utf16.utf8_to_utf16(path)
+    game_classify(mut image, cls)
+}
+
+test "unknown programs may be games, while players, tools and browsers never are" {
+    assert games_test_kind("D:\\installed games\\phantom blade zero\\platform\\steam\\PBZ.exe", "UnrealWindow") == IS_GAME
+    assert games_test_kind("D:\\Indie\\Quest.exe", "SDL_app") == MAYBE_GAME
+    assert games_test_kind("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe", "Qt5QWindowIcon") == NOT_GAME
+    assert games_test_kind("C:\\Tools\\WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS") == NOT_GAME
+    assert games_test_kind("C:\\Windows\\System32\\Bubbles.scr", "WindowsScreenSaverClass") == NOT_GAME
+    assert games_test_kind("C:\\Apps\\App.exe", "Chrome_WidgetWin_1") == NOT_GAME
+}
+
+test "an unknown full-screen program needs two busy GPU samples in a row" {
+    let h = Hunch {}
+    assert !hunch_step(mut h, 7, 1000000, 1000000)
+    assert !hunch_step(mut h, 7, 2000000, 1200000) // too soon to measure
+    assert !hunch_step(mut h, 7, 3000000, 2000000) // 20% busy, first sample
+    assert hunch_step(mut h, 7, 5000000, 3000000)  // 20% busy, second sample
+    assert !hunch_step(mut h, 8, 5000000, 4000000) // another process starts over
+    assert !hunch_step(mut h, 8, 5100000, 5000000) // 1% busy
+    assert !hunch_step(mut h, 8, 7100000, 6000000)
+    assert !hunch_step(mut h, 8, 7100000, 7000000) // idle resets the streak
+    assert !hunch_step(mut h, 8, 9100000, 8000000)
+    assert !hunch_step(mut h, 8, -1, 9000000)      // unreadable is never a game
 }

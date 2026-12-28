@@ -1,6 +1,6 @@
 Package {
     name: "redline"
-    version: "1.0.1"
+    version: "1.0.2"
     toolchain: "0.0.25"
     entry: "redline.main"
     src: "src"
@@ -21,8 +21,8 @@ Package {
         symbols: ["*", "@indirect"]
         windows: Link {
             lib_dirs: ["build/lib"]
-            c_sources: ["native/sensors.c"]
-            libs: ["redline_present", "libvcruntime", "user32", "shell32", "kernel32", "gdi32", "advapi32", "winsqlite3", "pdh", "powrprof", "psapi", "dwmapi", "dxgi", "ole32", "oleaut32", "tdh", "version", "shlwapi", "comctl32", "shcore", "ntdll"]
+            c_sources: ["native/sensors.c", "native/access.c"]
+            libs: ["redline_present", "libvcruntime", "user32", "shell32", "kernel32", "gdi32", "advapi32", "winsqlite3", "pdh", "powrprof", "psapi", "dwmapi", "dxgi", "ole32", "oleaut32", "tdh", "version", "shlwapi", "comctl32", "shcore", "ntdll", "netapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

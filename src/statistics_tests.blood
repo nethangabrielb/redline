@@ -54,7 +54,7 @@ test "statistics invalid markers identity changes and overflow never bridge" {
     let _ = stats_sample(mut s, 1)
     assert stats_live(s, 1) == 1000000.0
     assert stats_push(mut s, Frame { at_us: 1, dt_us: 999 }).flags == GAP
-    assert stats_live(s, 2) == 0.0
+    assert stats_live(s, 2) == 1000000.0 // a gap keeps earlier valid intervals
     let _ = stats_sample(mut s, 2)
     assert stats_push(mut s, Frame { at_us: 4, dt_us: 1, chain: 2 }).flags == GAP
     let _ = stats_sample(mut s, 2)
@@ -106,7 +106,8 @@ test "statistics ring wrap reports incomplete rolling windows and keeps graph ga
     let _ = stats_push(mut s, Frame { at_us: 820000, flags: LOST })
     assert stats_live(s, 820001) == 0.0
     let _ = stats_push(mut s, Frame { at_us: 840000, dt_us: 20000 })
-    assert stats_live(s, 840000) == 50.0
+    assert stats_live(s, 840000) == 0.0 // still more than one ring per second
+    assert stats_live(s, 1819400) == 50.0
     let out = [Frame {}; 5]
     assert stats_recent(s, mut out) == 5
     assert out[0].at_us == 819100 && out[2].at_us == 819300

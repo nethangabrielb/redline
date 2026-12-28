@@ -30,12 +30,17 @@ foreach ($unit in $units) {
         }
         'PresentMonTraceSession.hpp' {
             $text = $text -replace '(?s)// event pacing-specific members.*?LARGE_INTEGER mStartTimestamp', 'LARGE_INTEGER mStartTimestamp'
+            $text = $text.Replace('bool mIsRealtimeSession = false;', "bool mIsRealtimeSession = false;`n    std::atomic<uint64_t> mWatermark{0}; // Redline: newest event time handed to the consumer").Replace('struct PMTraceSession {', "#include <atomic>`nstruct PMTraceSession {")
+            if ($text -notmatch 'mWatermark') { throw 'PMTraceSession changed upstream; review the watermark patch.' }
             $text = $text -replace '(?m)^.*(mEtwEventLatencyStats|void (Process|Reset)EtwEventLatencyStats).*$', ''
         }
         'PresentMonTraceSession.cpp' {
             $text = $text -replace '(?s)if constexpr \(IS_REALTIME_SESSION\) \{\s*session->ProcessEtwEventLatencyStats.*?VerboseTraceEvent\(', 'VerboseTraceEvent('
             $text = $text -replace '(?s)void PMTraceSession::ProcessEtwEventLatencyStats.*?ULONG PMTraceSession::StartProviders', 'ULONG PMTraceSession::StartProviders'
             $text = $text.Replace('ResetEtwEventLatencyStats();', '')
+            $callback = 'auto session = (PMTraceSession*) pEventRecord->UserContext;'
+            $text = $text.Replace($callback, "$callback`n    session->mWatermark.store(uint64_t(pEventRecord->EventHeader.TimeStamp.QuadPart), std::memory_order_release);")
+            if ($text -notmatch 'mWatermark') { throw 'EventRecordCallback changed upstream; review the watermark patch.' }
         }
     }
     [IO.File]::WriteAllText((Join-Path $stage $unit.Name), $text)

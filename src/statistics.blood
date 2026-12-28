@@ -112,8 +112,8 @@ pub fn stats_push(mut s: Stats, f: Frame) -> Frame {
         s.bins[i].count += 1
         s.bins[i].sum += x.dt_us
         s.occupied[i / 64] |= 1u64 << (i % 64)
-        if s.core.streak > STATS_RING { s.evicted_at = s.ring[s.next].at_us }
     }
+    if s.used == STATS_RING { s.evicted_at = s.ring[s.next].at_us }
     s.ring[s.next] = x
     s.next = (s.next + 1) % STATS_RING
     if s.used < STATS_RING { s.used += 1 }
@@ -132,20 +132,23 @@ priv fn stats_rate(n: u64, us: u64) -> f64 {
     n.to_f64() * 1000000.0 / us.to_f64()
 }
 
-// Use full intervals ending in (now - 1s, now]. If more than 8192 are
+// Use every valid interval ending in (now - 1s, now]; gaps are skipped, not
+// bridged, and do not discard the valid intervals around them. If over 8192 are
 // eligible, return unavailable rather than present a truncated window.
 pub fn stats_live(s: Stats, now_us: u64) -> f64 {
-    if s.core.streak == 0 || now_us < s.core.previous.at_us { return 0.0 }
-    if s.core.streak > STATS_RING && now_us - s.evicted_at < 1000000 { return 0.0 }
+    if s.core.totals.count == 0 || now_us < s.core.previous.at_us { return 0.0 }
     let us = 0u64
     let n = 0u64
-    let limit = std.num.min(s.core.streak, STATS_RING)
-    while n < limit {
-        let x = s.ring[(s.next + STATS_RING - 1 - n) % STATS_RING]
-        if now_us - x.at_us >= 1000000 { break }
+    let seen = 0u64
+    while seen < s.used {
+        let x = s.ring[(s.next + STATS_RING - 1 - seen) % STATS_RING]
+        seen += 1
+        if (x.flags & GAP) != 0 || x.at_us > now_us { continue }
+        if now_us - x.at_us >= 1000000 { return stats_rate(n, us) }
         us += x.dt_us
         n += 1
     }
+    if s.used == STATS_RING && s.evicted_at != 0 && since(now_us, s.evicted_at) < 1000000 { return 0.0 }
     stats_rate(n, us)
 }
 

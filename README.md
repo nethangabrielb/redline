@@ -134,6 +134,8 @@ Measured across 20 trials using Redline's open-source D3D11 validation workload 
 ### Running Redline
 
 - Launch `Redline.exe` from the Start menu, Desktop shortcut, or `%LOCALAPPDATA%\Programs\Redline\Redline.exe`.
+- Leave Redline running and open a game. It is detected automatically and the overlay appears; `Alt+F` hides it, and Redline remembers that choice.
+- If an app is picked up by mistake, click **Not a Game** and it stays ignored. Undo this in **Settings**.
 - `--tray` — Start quietly in the system tray without loading D3D12 or opening the dashboard.
 - `--report <id>` / `--open-report <id>` — Open a saved session or benchmark directly (activating the existing single instance if running).
 - `--db <path>` (or `REDLINE_DB` env var) — Use a custom SQLite database path instead of `%LOCALAPPDATA%\Redline\redline.sqlite`.
@@ -181,9 +183,10 @@ Redline/
 │   ├── layer.blood                # Non-activating click-through Win32 layered overlay + DPI
 │   ├── config.blood & format.blood# Profile inheritance, 5 presets, telemetry formatting
 │   ├── desktop.blood, charts.blood, ui.blood, ui_tools.blood # Native D3D12 8-screen UI
-│   └── *_tests.blood              # 45 native unit, SQLite, concurrency & D3D12 render tests
+│   └── *_tests.blood              # 56 native unit, SQLite, concurrency & D3D12 render tests
 ├── native/
 │   ├── present.cpp & present.h    # Narrow C ABI wrapper over PresentMon v2.6.1 PresentData
+│   ├── access.c                   # One-time FPS permission (UAC) and elevated hand-over
 │   ├── sensors.c                  # Narrow C adapter for NVML/ADLX/IGCL/DXGI/PDH
 │   └── build-present.ps1          # Compiles static /MT build/lib/redline_present.lib
 ├── tools/
@@ -228,7 +231,7 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 .\tools\build.ps1 -Config Release
 
 # 3. Full Release build + notices + MSI + portable ZIP + SHA256SUMS -> dist\
-.\tools\build.ps1 -Config Release -Version 1.0.1 -Package
+.\tools\build.ps1 -Config Release -Version 1.0.2 -Package
 ```
 
 *(If MSVC Build Tools live outside default `Program Files` paths and are not indexed by `vswhere.exe`, set `$env:VCVARS64` or `$env:VS_BUILD_TOOLS` before running `.\tools\build.ps1`.)*
@@ -237,11 +240,10 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 
 ## Troubleshooting & Known Limitations
 
-- **ETW Capture Access Denied (Win32 Error 5):** Starting a real-time Windows ETW Present trace requires membership in the local **Performance Log Users** group (recommended — no UAC elevation needed at runtime) or running elevated. Ask an administrator to run:
+- **ETW Capture Access Denied (Win32 Error 5):** Starting a real-time Windows ETW Present trace requires membership in the local **Performance Log Users** group (recommended — no UAC elevation needed at runtime) or running elevated. Click **Enable FPS** in Redline and choose **Yes**. Redline restarts with access and adds only your account to that group; after your next Windows sign-in it no longer needs administrator access. To do it by hand, run this as administrator, then sign out and back in:
   ```cmd
   net localgroup "Performance Log Users" "%USERNAME%" /add
   ```
-  then **sign out and sign back in** and click **Retry Capture** in Redline.
 - **Exclusive Fullscreen:** Non-activating layered Win32 overlays work on windowed and borderless fullscreen games; legacy exclusive fullscreen may prevent desktop layered composition over the swap chain. Background capture and benchmarking continue unaffected.
 - **CPU Package Temperature / Power:** Unprivileged user-mode Windows does not expose a universal CPU package temperature/power API across chipsets without a kernel driver. Redline intentionally omits kernel drivers and marks unavailable channels explicitly as **Unavailable**.
 - **AMD GPU Testing:** ADLX bindings are implemented, though live hardware testing to date has been performed on Intel UHD + NVIDIA RTX 4050 hardware.

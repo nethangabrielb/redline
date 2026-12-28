@@ -36,7 +36,7 @@ priv fn overlay_metric(m: u32, r: Readings) -> str {
     let t = if r.recording { r.bench } else { r.stats }
     let approx = if r.approximate { "~" } else { "" }
     match m {
-        1 => if r.fps > 0.0 { value_text(r.fps, " FPS", 0) } else { "— FPS" },
+        1 => if r.fps > 0.0 { value_text(r.fps, " FPS", 0) } else if r.frozen { "0 FPS" } else { "— FPS" },
         2 => interval_text(r.ms),
         3 if s.gpu_c >= 0.0 => "GPU  ${fixed(s.gpu_c, 0)}°C",
         5 if s.gpu >= 0.0 => "GPU  ${fixed(s.gpu, 0)}%",

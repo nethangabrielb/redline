@@ -30,7 +30,10 @@ Games may create auxiliary swap chains (launchers, splash windows, UI overlays, 
 ## 4. Frame Rate & Percentile Statistics
 
 - **Average FPS:** `1,000,000 * valid_count / valid_elapsed_us` (= `1,000 / mean_valid_ms`).
-- **Live FPS:** Computed from all valid uninterrupted intervals ending inside `(now - 1 s, now]` within the 8,192-frame preallocated ring buffer.
+- **Live FPS:** Computed from all valid intervals ending inside the last second of the **capture clock**, within the 8,192-frame preallocated ring buffer. The capture clock is the timestamp of the newest ETW event of any process that Windows has delivered. Windows hands events over in batches, so measuring against the wall clock would mistake late delivery for missing frames. Redline also flushes its own session every 100 ms to keep that clock close to real time.
+- **Live frame time:** `1,000 / live FPS`, so both numbers always agree.
+- **0 FPS vs unavailable:** If the capture clock moves on for at least one second with no new frame, the game really stopped presenting: Redline shows `0 FPS` and the time since the last frame. If the capture clock itself stops for three seconds, FPS is unavailable (`—`).
+- **Frame-time graph:** Time is divided into equal slots aligned to the session clock (100 ms in the overlay). The line is the mean frame time per slot. Each counted stutter is drawn in red up to its real peak, so averaging never hides it. The scale moves in fixed steps, and at most 2% of frames may exceed it.
 - **1% Low and 0.1% Low:** Computed as `1,000 / mean_ms` of the slowest `ceil(N / 100)` and `ceil(N / 1000)` valid intervals respectively. Reported as **Collecting** (`0.0`) until at least 100 valid intervals (for 1% low) or 1,000 valid intervals (for 0.1% low) exist.
 - **Percentiles:** Median uses the midpoint of the two central valid intervals; `p95`, `p99`, and `p99.9` use nearest-rank indexing on valid intervals.
 - **Live vs Saved Precision:**

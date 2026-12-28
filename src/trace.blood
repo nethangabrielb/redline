@@ -1,0 +1,124 @@
+namespace redline
+
+// One frame-time line shared by the overlay, dashboard and editor preview.
+// Time is cut into equal slots aligned to the session clock, so a slot never
+// changes shape as the view scrolls. The line is the mean frame time per slot;
+// each counted stutter keeps its real peak and is drawn separately in red.
+// Chained spikes get no bar: paired presents (as with frame generation) would
+// otherwise fill the graph with marks the stutter counter does not count.
+const TRACE_SLOTS: u64 = 192
+const TRACE_LIVE_SLOTS: u64 = 50
+const TRACE_LIVE_US: u64 = 100000
+
+@derive(Copy)
+struct TraceSlot {
+    sum: u64 = 0
+    hits: u64 = 0
+    peak: u64 = 0
+    stutter: bool = false
+    gap: bool = false
+}
+
+struct Trace {
+    first: u64 = 0
+    width: u64 = 1000
+    slots: Vec<TraceSlot> = []
+}
+
+fn trace_mean(s: TraceSlot) -> u64 { if s.hits == 0 { 0u64 } else { s.sum / s.hits } }
+
+fn trace_joined(a: TraceSlot, b: TraceSlot) -> bool { a.hits != 0 && b.hits != 0 && !b.gap }
+
+priv fn trace_end_slot(f: Frame, width: u64) -> u64 { (if f.at_us > 0 { f.at_us - 1 } else { 0u64 }) / width }
+
+// A long frame fills every slot it covers, so a stall reads as a plateau.
+fn trace_build(frames: [Frame], first: u64, width: u64, count: u64) -> Trace {
+    let t = Trace { first, width, slots: Vec.filled<TraceSlot>(count, TraceSlot {}) }
+    if count == 0 { return t }
+    let prev = Frame {}
+    for f in frames {
+        let end = trace_end_slot(f, width)
+        let inside = end >= first && end - first < count
+        if layer_break(prev, f) {
+            if inside { t.slots[end - first].gap = true }
+        } else {
+            let from = std.num.max(since(f.at_us, f.dt_us) / width, first)
+            let to = std.num.min(end, first + count - 1)
+            let i = from
+            while i <= to {
+                t.slots[i - first].sum += f.dt_us
+                t.slots[i - first].hits += 1
+                i += 1
+            }
+            if inside && (f.flags & STUTTER) != 0 {
+                t.slots[end - first].stutter = true
+                t.slots[end - first].peak = std.num.max(t.slots[end - first].peak, f.dt_us)
+            }
+        }
+        prev = f
+    }
+    t
+}
+
+// Overlay: the last five seconds in complete slots only.
+fn trace_live(frames: [Frame]) -> Trace {
+    if frames.len() == 0 { return Trace {} }
+    let done = frames[frames.len() - 1].at_us / TRACE_LIVE_US
+    let count = std.num.min(done, TRACE_LIVE_SLOTS)
+    trace_build(frames, done - count, TRACE_LIVE_US, count)
+}
+
+// Dashboard: every supplied frame, in at most 192 slots of a round width.
+fn trace_fit(frames: [Frame]) -> Trace {
+    if frames.len() == 0 { return Trace {} }
+    let last = frames[frames.len() - 1]
+    let begin = since(frames[0].at_us, frames[0].dt_us)
+    if last.at_us < begin { return Trace {} }
+    let width = 1000u64
+    let step = 0u64
+    while trace_end_slot(last, width) >= begin / width + TRACE_SLOTS {
+        width = if step % 3 == 1 { width / 2 * 5 } else { width * 2 }
+        step += 1
+    }
+    let first = begin / width
+    let end = trace_end_slot(last, width)
+    trace_build(frames, first, width, if end >= first { end - first + 1 } else { 0u64 })
+}
+
+fn trace_slot_of(t: Trace, f: Frame) -> u64 {
+    let end = trace_end_slot(f, t.width)
+    if end < t.first || t.slots.len() == 0 { return 0 }
+    std.num.min(end - t.first, t.slots.len() - 1)
+}
+
+// Slowest frame touching a slot, for inspection.
+fn trace_pick(t: Trace, frames: [Frame], slot: u64) -> u64 {
+    let best = 0u64
+    let found = false
+    let at = t.first + slot
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        if trace_end_slot(f, t.width) < at || since(f.at_us, f.dt_us) / t.width > at { continue }
+        let better = (f.flags & GAP) == 0 && (f.dt_us > frames[best].dt_us || (frames[best].flags & GAP) != 0)
+        if !found || better { best = i; found = true }
+    }
+    best
+}
+
+// Fixed steps keep the scale still. At most 2% of frames may exceed it, so one
+// stall cannot flatten the rest of the line; it is drawn up to the top edge.
+fn trace_ceiling(frames: [Frame]) -> u64 {
+    let top = 33333u64
+    for next in [33333u64, 50000, 100000, 200000, 500000, 1000000, 2000000, 5000000] {
+        top = next
+        let valid = 0u64
+        let over = 0u64
+        for f in frames {
+            if (f.flags & (GAP | LOST)) != 0 || f.dt_us == 0 { continue }
+            valid += 1
+            if f.dt_us > next { over += 1 }
+        }
+        if over * 50 <= valid { break }
+    }
+    top
+}

@@ -228,7 +228,7 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 .\tools\build.ps1 -Config Release
 
 # 3. Full Release build + notices + MSI + portable ZIP + SHA256SUMS -> dist\
-.\tools\build.ps1 -Config Release -Version 1.0.0 -Package
+.\tools\build.ps1 -Config Release -Version 1.0.1 -Package
 ```
 
 *(If MSVC Build Tools live outside default `Program Files` paths and are not indexed by `vswhere.exe`, set `$env:VCVARS64` or `$env:VS_BUILD_TOOLS` before running `.\tools\build.ps1`.)*

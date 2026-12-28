@@ -31,7 +31,7 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 .\tools\build.ps1 -Config Debug -Test
 
 # Full Release build + notices + per-user MSI
-.\tools\build.ps1 -Config Release -Version 1.0.0 -Package
+.\tools\build.ps1 -Config Release -Version 1.0.1 -Package
 ```
 
 If Visual Studio Build Tools are installed in a non-standard directory not discovered by `vswhere.exe`, set `$env:VCVARS64` or `$env:VS_BUILD_TOOLS` before running `.\tools\build.ps1`.

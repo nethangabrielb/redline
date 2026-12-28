@@ -1,0 +1,93 @@
+namespace redline
+
+// The clock for all telemetry is Windows QueryPerformanceCounter. All persisted
+// offsets and durations use microseconds, never Unix time or display cadence.
+@derive(Copy)
+@repr(C)
+pub struct Present {
+    qpc: u64 = 0
+    chain: u64 = 0
+    pid: u32 = 0
+    flags: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Frame {
+    at_us: u64 = 0
+    dt_us: u64 = 0
+    chain: u64 = 0
+    flags: u32 = 0
+    pid: u32 = 0
+}
+
+// Low bits are Redline quality markers; high bits are PresentMon metadata.
+pub const GAP: u32 = 1
+pub const STUTTER: u32 = 2
+pub const SPIKE: u32 = 4
+pub const LOST: u32 = 8
+
+// Negative means unavailable. Counts are bytes, rates MHz, power W, temperature C.
+@derive(Copy)
+@repr(C)
+pub struct Sensor {
+    at_us: u64 = 0
+    cpu: f64 = -1.0
+    cpu_mhz: f64 = -1.0
+    cpu_c: f64 = -1.0
+    cpu_w: f64 = -1.0
+    gpu: f64 = -1.0
+    gpu_c: f64 = -1.0
+    gpu_mhz: f64 = -1.0
+    gpu_mem_mhz: f64 = -1.0
+    gpu_w: f64 = -1.0
+    vram: i64 = -1
+    vram_total: i64 = -1
+    shared: i64 = -1
+    ram: i64 = -1
+    ram_total: i64 = -1
+    working_set: i64 = -1
+    core_count: u32 = 0
+    cores: [i16; 128] = [-1i16; 128]
+}
+
+pub struct Hardware {
+    cpu: str = ""
+    gpu: str = ""
+    driver: str = ""
+    vendor: str = ""
+}
+
+@derive(Copy)
+pub struct Summary {
+    count: u64 = 0
+    elapsed_us: u64 = 0
+    gaps: u64 = 0
+    lost: u64 = 0
+    stutters: u64 = 0
+    avg: f64 = 0.0
+    low1: f64 = 0.0
+    low01: f64 = 0.0
+    median: f64 = 0.0
+    p95: f64 = 0.0
+    p99: f64 = 0.0
+    p999: f64 = 0.0
+    worst: f64 = 0.0
+    jitter: f64 = 0.0
+}
+
+// A benchmark owns a separate interval and refers to its parent when saved.
+pub struct Run {
+    id: i64 = 0
+    parent: i64 = 0
+    benchmark: bool = false
+    game: str = ""
+    started: i64 = 0
+    origin_us: u64 = 0
+    duration_us: u64 = 0
+    interrupted: bool = false
+    width: u32 = 0
+    height: u32 = 0
+    hardware: Hardware = Hardware {}
+    stats: Summary = Summary {}
+}

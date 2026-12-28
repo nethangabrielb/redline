@@ -1,0 +1,54 @@
+namespace redline
+
+// Selected game window. Identity is PID + process creation time, not a title.
+pub struct Game {
+    hwnd: u64 = 0
+    pid: u32 = 0
+    born: u64 = 0
+    name: str = ""
+    width: u32 = 0
+    height: u32 = 0
+}
+
+@derive(Copy)
+pub struct Layout {
+    order: [u32; 22] = [0u32; 22]
+    count: u64 = 0
+    horizontal: bool = false
+}
+
+// RGB, opacity in percent. Custom x/y are normalized percentages of free space.
+@derive(Copy)
+pub struct Profile {
+    preset: u32 = 1
+    position: u32 = 0
+    x: u32 = 5
+    y: u32 = 5
+    scale: u32 = 100
+    font: u32 = 18
+    text: u32 = 0xf6f7fa
+    back: u32 = 0x101216
+    opacity: u32 = 72
+    layouts: [Layout; 5] = [Layout {}; 5]
+}
+
+// A bounded, UI-owned view. No scheduler, dashboard or OS types in capture.
+pub struct Readings {
+    fps: f64 = 0.0
+    ms: f64 = 0.0
+    stats: Summary = Summary {}
+    bench: Summary = Summary {}
+    duration: u64 = 0
+    elapsed: u64 = 0
+    recording: bool = false
+    approximate: bool = false
+    sensor: Sensor = Sensor {}
+    hardware: Hardware = Hardware {}
+    frames: Vec<Frame> = []
+    sensors: Vec<Sensor> = []
+}
+
+pub struct OverlayContent {
+    lines: Vec<str> = []
+    graph: bool = false
+}

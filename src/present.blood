@@ -1,0 +1,11 @@
+namespace redline
+
+// Shareable so the capture worker can borrow this service. Only that worker
+// calls start/read/stop, serially. start returns a Win32 error or zero.
+pub shareable extern service PresentHost {
+    fn start(pid: u32) -> u32 = "redline_present_start"
+    // Number of records, zero on timeout, or a negative Win32 status.
+    // Pass at least one u64; lost[0] counts loss indications, not dropped frames.
+    fn read(mut out: [Present], wait_ms: u32, @ptr mut lost: [u64]) -> i32 = "redline_present_read"
+    fn stop() = "redline_present_stop"
+}

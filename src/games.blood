@@ -1,0 +1,196 @@
+namespace redline
+
+pub extern service GameHost {
+    fn front() -> u64 = "GetForegroundWindow"
+    fn shell() -> u64 = "GetShellWindow"
+    fn desktop() -> u64 = "GetDesktopWindow"
+    fn next(parent: u64, after: u64, cls: u64, name: u64) -> u64 = "FindWindowExW"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn style(hwnd: u64, index: i32) -> i32 = "GetWindowLongW"
+    fn attribute(hwnd: u64, key: u32, mut value: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn caption_length(hwnd: u64) -> i32 = "GetWindowTextLengthW"
+    fn class_name(hwnd: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetClassNameW"
+    fn rect(hwnd: u64, @ptr mut bounds: [u32]) -> i32 = "GetClientRect"
+    fn owner(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn self_pid() -> u32 = "GetCurrentProcessId"
+    fn open_process(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn close_process(handle: u64) -> i32 = "CloseHandle"
+    fn wait_process(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn times(handle: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn image(handle: u64, flags: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+}
+
+priv fn game_pid(hwnd: u64) -> u32 needs { GameHost } {
+    let pid = 0u32
+    if hwnd == 0 || GameHost.owner(hwnd, mut pid) == 0 { return 0 }
+    pid
+}
+
+// PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE. A zero-time wait tests
+// termination even when the program itself returns STILL_ACTIVE (259).
+priv fn game_open(pid: u32) -> u64 needs { GameHost } {
+    if pid == 0 || pid == GameHost.self_pid() { return 0 }
+    GameHost.open_process(0x101000, 0, pid)
+}
+
+priv fn game_birth(handle: u64) -> u64 needs { GameHost } {
+    let created = 0u64
+    let exited = 0u64
+    let kernel = 0u64
+    let user = 0u64
+    if GameHost.times(handle, mut created, mut exited, mut kernel, mut user) == 0 || GameHost.wait_process(handle, 0) != 258 { return 0 }
+    created
+}
+
+fn game_alive(g: Game) -> bool needs { GameHost } {
+    if g.born == 0 { return false }
+    let handle = game_open(g.pid)
+    if handle == 0 { return false }
+    defer GameHost.close_process(handle)
+    game_birth(handle) == g.born
+}
+
+fn game_focused(g: Game) -> bool needs { GameHost } {
+    g.hwnd != 0 && g.pid != 0 && GameHost.front() == g.hwnd && game_pid(g.hwnd) == g.pid && GameHost.iconic(g.hwnd) == 0
+}
+
+// Use client dimensions, never desktop coordinates or primary monitor bounds.
+priv fn game_window(hwnd: u64, pid: u32) -> Game needs { GameHost } {
+    if pid == 0 || pid == GameHost.self_pid() || hwnd == GameHost.desktop() || hwnd == GameHost.shell() { return Game {} }
+    if GameHost.visible(hwnd) == 0 || (GameHost.style(hwnd, -20) & 0x08000080) != 0 { return Game {} }
+    let cloaked = 0u32
+    if GameHost.attribute(hwnd, 14, mut cloaked, 4) == 0 && cloaked != 0 { return Game {} }
+    let bounds = [0u32; 4]
+    if GameHost.rect(hwnd, mut bounds) == 0 || bounds[2] == 0 || bounds[3] == 0 { return Game {} }
+    Game { hwnd, pid, width: bounds[2], height: bounds[3] }
+}
+
+fn game_basename(units: [u16]) -> str {
+    let i = units.len
+    while i != 0 && units[i - 1] != 92 && units[i - 1] != 47 { i -= 1 }
+    std.utf16.utf16_to_utf8_lossy(units[i..])
+}
+
+priv fn game_identify(mut g: Game) -> bool needs { GameHost } {
+    let handle = game_open(g.pid)
+    if handle == 0 { return false }
+    defer GameHost.close_process(handle)
+    let path = [0u16; 32768]
+    let n = 32768u32
+    if GameHost.image(handle, 0, mut path, mut n) == 0 { return false }
+    g.born = game_birth(handle)
+    if g.born == 0 || game_pid(g.hwnd) != g.pid { return false }
+    g.name = game_basename(path[..n.to_u64()])
+    g.name.len != 0 && !(g.name == "explorer.exe" && game_shell_surface(g.hwnd))
+}
+
+priv fn game_shell_surface(hwnd: u64) -> bool needs { GameHost } {
+    let cls = [0u16; 32]
+    let count = GameHost.class_name(hwnd, mut cls, 32)
+    if count <= 0 { return false }
+    let name = std.utf16.utf16_to_utf8_lossy(cls[..count.to_u64()])
+    name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+}
+
+fn game_foreground() -> Game needs { GameHost } {
+    let hwnd = GameHost.front()
+    let g = game_window(hwnd, game_pid(hwnd))
+    if g.pid == 0 || GameHost.iconic(hwnd) != 0 || !game_identify(mut g) || GameHost.front() != hwnd { return Game {} }
+    move g
+}
+
+// Normalize only the local classification buffer. Never return the path.
+fn game_recognized(mut image: [u16], cls: str) -> bool {
+    for c in mut image {
+        if c >= 65 && c <= 90 { c += 32 }
+    }
+    let path = std.utf16.utf16_to_utf8_lossy(image)
+    let start = (path.rfind("\\") ?? path.len)
+    if start == path.len || !path.ends_with(".exe") { return false }
+    let exe = path[start + 1..]
+    if cls.starts_with("Chrome_WidgetWin_") || cls == "MozillaWindowClass" || cls == "#32770" || cls == "CabinetWClass" { return false }
+    // Helpers can share both an engine class and an install tree with a game.
+    if exe.contains("launcher") || exe.contains("updater") || exe.contains("bootstrap") || exe.contains("helper") { return false }
+    if exe.contains("crashreport") || exe.contains("crashpad") || exe.contains("crashhandler") || exe.contains("crashsender") { return false }
+    if exe.contains("overlay") || exe.contains("anticheat") || exe.contains("editor") || exe.contains("install") || exe.contains("configurator") { return false }
+    match exe {
+        "steam.exe" | "galaxyclient.exe" | "battle.net.exe" | "eadesktop.exe" | "riotclientservices.exe" => return false,
+        "leagueclient.exe" | "leagueclientux.exe" | "ubisoftconnect.exe" | "playgtav.exe" | "start_protected_game.exe" => return false,
+        "chrome.exe" | "firefox.exe" | "msedge.exe" | "brave.exe" | "opera.exe" | "discord.exe" | "explorer.exe" => return false,
+        "unity.exe" | "blender.exe" | "wallpaper32.exe" | "wallpaper64.exe" | "losslessscaling.exe" | "obs64.exe" | "obs32.exe" | "godot.exe" => return false,
+        "vrmonitor.exe" | "vrdashboard.exe" | "vrcompositor.exe" | "steamvr.exe" | "setup.exe" | "server.exe" => return false,
+        "minecraft.windows.exe" | "robloxplayerbeta.exe" | "genshinimpact.exe" | "starrail.exe" => return true,
+        "wow.exe" | "wowclassic.exe" | "overwatch.exe" | "diablo iv.exe" | "league of legends.exe" => return true,
+        "ffxiv_dx11.exe" | "gta5.exe" | "rdr2.exe" | "osu!.exe" => return true,
+        "javaw.exe" => return cls == "GLFW30" && (path.contains("\\minecraft") || path.contains("\\.minecraft\\")),
+        _ => {}
+    }
+    if cls == "UnityWndClass" || cls == "UnrealWindow" || cls == "Valve001" || cls == "CryENGINE" { return true }
+    if exe.ends_with("-win64-shipping.exe") { return true }
+    let dir = path[..start]
+    if dir.contains("\\steamapps\\common\\") || dir.contains("\\gog games\\") || dir.contains("\\xboxgames\\") { return true }
+    if dir.contains("\\ea games\\") || dir.contains("\\origin games\\") || dir.contains("\\ubisoft game launcher\\games\\") { return true }
+    dir.contains("\\epic games\\") && !dir.contains("\\epic games\\launcher") && !dir.contains("\\epic games\\ue_")
+}
+
+fn game_candidate(g: Game) -> bool needs { GameHost } {
+    if g.width < 320 || g.height < 180 || g.born == 0 || game_pid(g.hwnd) != g.pid { return false }
+    let handle = game_open(g.pid)
+    if handle == 0 { return false }
+    defer GameHost.close_process(handle)
+    let path = [0u16; 32768]
+    let n = 32768u32
+    if GameHost.image(handle, 0, mut path, mut n) == 0 || game_birth(handle) != g.born { return false }
+    let cls = [0u16; 256]
+    let count = GameHost.class_name(g.hwnd, mut cls, 256)
+    if count <= 0 { return false }
+    game_recognized(mut path[..n.to_u64()], std.utf16.utf16_to_utf8_lossy(cls[..count.to_u64()]))
+}
+
+fn game_larger(a: Game, b: Game) -> bool {
+    a.width.to_u64() * a.height.to_u64() > b.width.to_u64() * b.height.to_u64()
+}
+
+// A disappearing cursor can invalidate FindWindowExW. Bound traversal even
+// under window churn and let the next user request take a fresh snapshot.
+fn game_list() -> Vec<Game> needs { GameHost } {
+    let result: Vec<Game> = []
+    let hwnd = 0u64
+    for _ in 0..4096 {
+        hwnd = GameHost.next(0, hwnd, 0, 0)
+        if hwnd == 0 { break }
+        let g = game_window(hwnd, game_pid(hwnd))
+        if g.pid == 0 || GameHost.caption_length(hwnd) <= 0 { continue }
+        let i = 0u64
+        while i < result.len() && result[i].pid != g.pid { i += 1 }
+        if i < result.len() && !game_larger(g, result[i]) { continue }
+        if !game_identify(mut g) { continue }
+        if i == result.len() { result.push(move g) } else { result[i] = move g }
+    }
+    move result
+}
+
+fn game_refresh(mut g: Game) -> bool needs { GameHost } {
+    if !game_alive(g) { return false }
+    let front = GameHost.front()
+    let best = Game {}
+    if game_pid(front) == g.pid { best = game_window(front, g.pid) }
+    if best.hwnd == 0 && game_pid(g.hwnd) == g.pid { best = game_window(g.hwnd, g.pid) }
+    // A window can disappear for an entire poll between splash and gameplay.
+    // Only search on recovery; stable targets never enumerate other windows.
+    if best.hwnd == 0 {
+        let hwnd = 0u64
+        for _ in 0..4096 {
+            hwnd = GameHost.next(0, hwnd, 0, 0)
+            if hwnd == 0 { break }
+            if game_pid(hwnd) != g.pid { continue }
+            let w = game_window(hwnd, g.pid)
+            if game_larger(w, best) { best = move w }
+        }
+    }
+    g.hwnd = best.hwnd
+    g.width = best.width
+    g.height = best.height
+    g.hwnd != 0
+}

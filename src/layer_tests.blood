@@ -1,0 +1,45 @@
+namespace redline
+
+test "layer scales DIP and player zoom together, rounding only once" {
+    assert layer_em(18, 100, 96) == 18
+    assert layer_em(18, 100, 144) == 27
+    assert layer_em(17, 125, 120) == 27
+    assert layer_em(18, 75, 192) == 27
+}
+
+test "layer corners and percent offsets stay client-relative on negative monitors" {
+    let style = Profile {}
+    let expected = [[-1912i32, -892], [-288i32, -892], [-288i32, -108], [-1912i32, -108]]
+    for i in 0..4u64 {
+        style.position = i.to_u32()
+        let pt = layer_origin(style, -1920, -900, 1640, 800, 8)
+        assert pt[0] == expected[i][0] && pt[1] == expected[i][1]
+    }
+    style.position = 4
+    style.x = 75
+    style.y = 100
+    let pt = layer_origin(style, -1920, -900, 1640, 800, 8)
+    assert pt[0] == -690 && pt[1] == -100
+    let tiny = layer_origin(Profile {}, 30, 70, 0, 4, 8)
+    assert tiny[0] == 30 && tiny[1] == 72
+}
+
+test "layer opacity applies only to backing; edges are premultiplied" {
+    assert layer_color(0xff0000, 0x0011ff, 0, 0) == 0
+    assert layer_color(0xff0000, 0x0011ff, 0, 128) == 0x80800000
+    assert layer_color(0xff0000, 0x0011ff, 0, 255) == 0xffff0000
+    assert layer_color(0xff0000, 0x0011ff, 100, 0) == 0xff0011ff
+    assert layer_color(0xff0000, 0x0000ff, 50, 127) == 0xbf7f0040
+}
+
+test "layer breaks traces on gaps, loss and stream changes but not genuine stalls" {
+    let old = Frame { at_us: 1, dt_us: 1, pid: 2, chain: 3 }
+    let next = Frame { at_us: 2000001, dt_us: 2000000, flags: STUTTER, ..old }
+    assert !layer_break(old, next)
+    assert layer_break(old, Frame { flags: GAP, ..next })
+    assert layer_break(old, Frame { flags: LOST, ..next })
+    assert layer_break(old, Frame { pid: 4, ..next })
+    assert layer_break(old, Frame { chain: 5, ..next })
+    assert layer_break(old, Frame { dt_us: 0, ..next })
+    assert layer_break(old, old)
+}

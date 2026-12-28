@@ -1,0 +1,129 @@
+namespace redline
+
+priv fn report_test_save(db: Db, move run: Run) -> i64 needs { Sql } {
+    run.id = db_start(db, run)
+    if !db_finish(db, run) { return 0 }
+    run.id
+}
+
+test "finished history pages, independent benchmarks and recovery protect active captures" {
+    provide { Sql, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("redline_reports")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "history.sqlite")?
+        let db = db_open(path)
+        assert db.ok
+        let game = "B's 世界"
+        let active = db_start(db, Run { game: "Hidden", started: 1 })
+        assert db_append(db, active, [Frame { at_us: 40000, dt_us: 40000 }], [])
+        let old = report_test_save(db, Run { game: "A", started: 10 })
+        let parent = report_test_save(db, Run { game: game.clone(), started: 20 })
+        let bench = report_test_save(db, Run { game: game.clone(), benchmark: true, parent, started: 20 })
+        assert old > 0 && parent > 0 && bench > 0
+        let first = report_list(db, "", 0, 0, 2)
+        assert first.len() == 2 && first[0].id == bench && first[1].id == parent
+        let next = report_list(db, "", 0, 2, 8)
+        assert next.len() == 1 && next[0].id == old
+        assert report_list(db, game, 0, 1, 1)[0].id == parent
+        assert report_list(db, game, 1, 0, 8)[0].id == parent
+        assert report_list(db, "", 2, 0, 8)[0].id == bench
+        assert report_list(db, "A", 2, 0, 8).len() == 0
+        assert report_list(db, "", 3, 0, 8).len() == 0
+        assert report_games(db, 0, 0, 1)[0] == "A"
+        let names = report_games(db, 1, 1, 8)
+        assert names.len() == 1 && names[0] == game
+        assert report_games(db, 0, 2, 8).len() == 0
+        assert report_games(db, 2, 0, 1)[0] == game
+        assert (report_get(db, active) ?? Run {}).id == 0
+        assert !report_delete(db, active)
+        assert report_prune(db, 20)
+        assert report_list(db, "", 0, 0, 8).len() == 2
+        assert report_delete(db, parent)
+        assert !report_delete(db, parent)
+        let saved = report_get(db, bench) ?? Run {}
+        assert saved.id == bench && saved.benchmark && saved.parent == parent
+        assert report_clear(db)
+        assert report_games(db, 0, 0, 8).len() == 0
+        assert db_append(db, active, [Frame { at_us: 41000, dt_us: 1000 }], [])
+        db_close(move db)
+        let recovered = db_open(path)
+        defer db_close(move recovered)
+        assert db_recover(recovered)
+        let row = report_get(recovered, active) ?? Run {}
+        assert row.interrupted && row.stats.count == 2 && row.stats.elapsed_us == 41000
+        assert report_delete(recovered, active)
+        assert db_frames(recovered, active, 0, 2).len() == 0
+    }
+}
+
+test "compact exact replay keeps real stalls and rejects count, clock and page mismatches" {
+    provide { Sql } {
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let run = Run { id: db_start(db, Run {}) }
+        let frames: Vec<Frame> = []
+        let stats = stats_new()
+        let at = 0u64
+        for i in 0..1003u64 {
+            let dt = if i == 300 { 7000000u64 } else { 32768u64 + i % 31 }
+            at += dt
+            let flags = if i == 45 { LOST } else if i == 10 { GAP } else { 0u32 }
+            frames.push(stats_push(mut stats, Frame { at_us: at, dt_us: dt, flags }))
+        }
+        assert stats_approximate(stats)
+        run.stats = stats_summary(stats)
+        assert db_append(db, run.id, frames.view_of(), [])
+        let actual = report_exact(db, run)
+        let expected = stats_final(frames.view_of())
+        assert actual.count == 1001 && actual.gaps == 2 && actual.lost == 1
+        assert actual.jitter == run.stats.jitter && actual.stutters == 1 && actual.worst == 7000.0
+        assert actual.median == expected.median && actual.p95 == expected.p95
+        assert actual.p99 == expected.p99 && actual.p999 == expected.p999
+        assert actual.low1 == expected.low1 && actual.low01 == expected.low01
+        run.stats.elapsed_us += 1
+        assert report_exact(db, run).count == 0
+        run.stats.elapsed_us -= 1
+        run.stats.count -= 1
+        run.stats.gaps += 1
+        assert report_exact(db, run).count == 0
+        run.stats = stats_summary(stats)
+        assert sql_exec(db, c"DELETE FROM chunks WHERE first=128")
+        assert report_exact(db, run).count == 0
+    }
+}
+
+test "large radix replay matches sorted tails at adjacent and tied ranks across pages" {
+    provide { Sql } {
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let run = Run { id: db_start(db, Run {}) }
+        let frames = Vec.with_capacity<Frame>(132002)
+        let stats = stats_new()
+        let at = 0u64
+        for i in 0..132001u64 {
+            let j = if i == 132000 { 1320u64 } else { i * 7919 % 132000 }
+            let dt = if j == 0 { 9000000000u64 }
+                else if j < 132 { 3000000u64 + j }
+                else if j < 1320 { 200000u64 + j }
+                else if j < 6600 { 32768u64 + j % 31 }
+                else if j < 66000 { 16000u64 } else { 8000u64 }
+            at += dt
+            if i == 8191 { frames.push(stats_push(mut stats, Frame { at_us: at, flags: GAP })) }
+            frames.push(stats_push(mut stats, Frame { at_us: at, dt_us: dt }))
+            if i < 131999 { continue }
+            let start = if i == 131999 { 0u64 } else { frames.len() - 1 }
+            assert db_append(db, run.id, frames[start..], [])
+            assert stats_approximate(stats)
+            run.stats = stats_summary(stats)
+            let actual = report_exact(db, run)
+            let expected = stats_final(frames.view_of())
+            assert actual.count == i + 1 && actual.gaps == 1
+            assert actual.elapsed_us == at && actual.jitter == run.stats.jitter
+            assert actual.median == expected.median && actual.p95 == expected.p95
+            assert actual.p99 == expected.p99 && actual.p999 == expected.p999
+            assert actual.low1 == expected.low1 && actual.low01 == expected.low01
+        }
+        assert sql_exec(db, c"DELETE FROM chunks WHERE first=8192")
+        assert report_exact(db, run).count == 0
+    }
+}

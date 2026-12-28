@@ -1,0 +1,57 @@
+namespace redline
+
+test "QPC timestamps keep real long frames, reject missing, reversed and discontinuous intervals" {
+    assert micros(123456789012345u64, 10000000) == 12345678901234
+    let seq = Sequence {}
+    let e = Present { pid: 4, chain: 3 }
+    assert interval(mut seq, 50, e).dt_us == 0
+    assert interval(mut seq, 51, e).dt_us == 1
+    assert interval(mut seq, 9000051, e).dt_us == 9000000
+    assert interval(mut seq, 0, e).flags & GAP != 0
+    assert interval(mut seq, 9000080, e).flags & GAP != 0
+    assert interval(mut seq, 9000070, e).flags & GAP != 0
+    assert interval(mut seq, 9000082, e).dt_us == 0
+    assert interval(mut seq, 9000092, e).dt_us == 10
+    seq.boundary = 9000100
+    assert interval(mut seq, 9000192, e).flags & GAP != 0
+    assert interval(mut seq, 9000892, e).dt_us == 700
+}
+
+test "primary chain retains its prefix, ignores a discarded companion, switches only after sustained replacement" {
+    let p = picker_new()
+    for i in 0u64..25 {
+        let _ = picker_observe(mut p, Present { qpc: 1 + i * 10000, chain: 2, flags: 0x02000000 }, 1000000)
+        let _ = picker_observe(mut p, Present { qpc: 2 + i * 10000, chain: 7, flags: 0x01000000 }, 1000000)
+    }
+    assert !p.selected && p.pending.len() == 50
+    assert picker_select(mut p, 250001, false) && p.primary == 7
+    p.pending.clear()
+    for i in 1u64..11 {
+        let _ = picker_observe(mut p, Present { qpc: 250001 + i * 100000, chain: 2 }, 1000000)
+        if i <= 9 { assert p.primary == 7 }
+    }
+    assert p.primary == 2
+}
+
+test "benchmark includes only complete intervals, flushes delayed ETW and disallows overlap" {
+    let b = Recording {}
+    assert !recording_toggle(mut b, 3, false)
+    assert recording_toggle(mut b, 100, true)
+    assert !recording_frame(mut b, Frame { at_us: 110, dt_us: 11 })
+    assert recording_frame(mut b, Frame { at_us: 115, dt_us: 5 })
+    assert recording_toggle(mut b, 130, true)
+    assert !recording_done(b, 150) && !recording_toggle(mut b, 150, true)
+    assert recording_frame(mut b, Frame { at_us: 128, dt_us: 13 })
+    assert !recording_frame(mut b, Frame { at_us: 138, dt_us: 10 })
+    assert recording_done(b, 160)
+    assert recording_done(Recording { start: 1, stop: 100 }, 2000100)
+}
+
+test "bounded selector handles a very busy or short-lived process and signals chain saturation" {
+    let p = picker_new()
+    for i in 1u64..257 { let _ = picker_observe(mut p, Present { qpc: i, chain: i % 20 }, 1000000) }
+    assert p.selected && p.overflow && p.pending.len() == 256
+    let short = picker_new()
+    let _ = picker_observe(mut short, Present { qpc: 1, chain: 10 }, 1000000)
+    assert picker_select(mut short, 2, true) && short.primary == 10
+}

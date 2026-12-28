@@ -1,0 +1,262 @@
+namespace redline
+
+const OVERVIEW: u32 = 0
+const LIVE: u32 = 1
+const BENCHES: u32 = 2
+const HISTORY: u32 = 3
+const COMPARE: u32 = 4
+const EDITOR: u32 = 5
+const HARDWARE: u32 = 6
+const OPTIONS: u32 = 7
+
+const NAV: u32 = 30
+const CLOSE_DASH: u32 = 31
+const CHOOSE: u32 = 32
+const RESET_BANNER: u32 = 33
+const INSPECT: u32 = 34
+const STEP: u32 = 35
+const WORST: u32 = 36
+const RESUME: u32 = 37
+const LOAD_RUN: u32 = 38
+const RETURN_LIST: u32 = 39
+const PAGE_LIST: u32 = 40
+const FILTER: u32 = 41
+const PAGE_TRACE: u32 = 42
+const COMPARE_A: u32 = 43
+const COMPARE_B: u32 = 44
+const DELETE_RUN: u32 = 45
+const CONFIRM_DELETE: u32 = 46
+const CANCEL_DELETE: u32 = 47
+const CLEAR: u32 = 48
+const RETENTION: u32 = 49
+const RECORD_HISTORY: u32 = 50
+const AUTOSTART: u32 = 51
+const EDIT_KEYS: u32 = 52
+const KEY_MOD: u32 = 53
+const KEY_SET: u32 = 54
+const KEY_SAVE: u32 = 55
+const KEY_CANCEL: u32 = 56
+const KEY_DEFAULTS: u32 = 57
+const EDIT_SCOPE: u32 = 58
+const RESET_PROFILE: u32 = 59
+const PRESET: u32 = 60
+const CORNER: u32 = 61
+const CHANGE_SCALE: u32 = 62
+const SIZE_TEXT: u32 = 63
+const OPACITY: u32 = 64
+const CUSTOM_X: u32 = 65
+const CUSTOM_Y: u32 = 66
+const INK: u32 = 67
+const BACK: u32 = 68
+const FLOW: u32 = 69
+const METRIC: u32 = 70
+const PRIOR: u32 = 71
+const LATER: u32 = 72
+const FOR_GAME: u32 = 73
+const RETRY_STORAGE: u32 = 74
+const SPIKE_NEXT: u32 = 75
+const PAGE_CORES: u32 = 76
+const FORGET_GAME: u32 = 77
+const CLEAR_COMPARE: u32 = 78
+const GO_REPORT: u32 = 79
+const PAGE_GAMES: u32 = 80
+const PICK_TARGET: u32 = 81
+const RETURN_GAME: u32 = 82
+const CLEAR_FILTER: u32 = 83
+const LAST_PAGE: u32 = 84
+const CONFIRM_CLEAR: u32 = 85
+const CANCEL_CLEAR: u32 = 86
+const TOGGLE_OVERLAY: u32 = 87
+const TOGGLE_BENCH: u32 = 88
+const RETRY_CAPTURE: u32 = 89
+const SAVE_PROFILE: u32 = 90
+const CHOOSE_AUTO: u32 = 91
+const REFRESH_GAMES: u32 = 92
+const CLOSE_CHOOSER: u32 = 93
+const QUIT_APP: u32 = 94
+
+@derive(Copy)
+struct Intent {
+    action: u32
+    item: u64 = 0
+    delta: i64 = 0
+}
+
+fn intent(action: u32) -> Intent { Intent { action } }
+fn pick(action: u32, item: u64) -> Intent { Intent { action, item } }
+fn change(action: u32, delta: i64) -> Intent { Intent { action, delta } }
+
+struct Timeline {
+    frames: Vec<Frame> = []
+    sensors: Vec<Sensor> = []
+    offset: u64 = 0
+    total: u64 = 0
+    selected: u64 = 0
+    pinned: bool = false
+}
+
+struct Library {
+    filter: str = ""
+    games: Vec<str> = []
+    group: u64 = 0
+    rows: Vec<Run> = []
+    recent: Vec<Run> = []
+    offset: u64 = 0
+    report: Run = Run {}
+    trace: Timeline = Timeline {}
+    left: Run = Run {}
+    right: Run = Run {}
+    deleting: i64 = 0
+    clearing: bool = false
+}
+
+struct Desk {
+    page: u32 = OVERVIEW
+    game: Game = Game {}
+    manual: bool = false
+    manual_name: str = ""
+    focused: bool = false
+    visible: bool = false
+    recording: bool = false
+    saving: bool = false
+    started: bool = false
+    denied: u32 = 0
+    interrupted: bool = false
+    no_layer: bool = false
+    db_path: str = ""
+    db_error: str = ""
+    toast: str = ""
+    alert: bool = false
+    last_run: i64 = 0
+    readings: Readings = Readings {}
+    origin: u64 = 0
+    frozen: Timeline = Timeline {}
+    prefs: Preferences = Preferences {}
+    bindings: [u32; 10] = [0u32; 10]
+    bind: u64 = 10
+    chord: u32 = 0
+    bind_error: str = ""
+    global: Profile = Profile {}
+    style: Profile = Profile {}
+    overridden: bool = false
+    edit_name: str = ""
+    preview: Profile = Profile {}
+    edited: bool = false
+    library: Library = Library {}
+    cores: u64 = 0
+    choices: Vec<Game> = []
+    choosing: bool = false
+    game_page: u64 = 0
+    commands: Vec<Intent> = []
+}
+
+fn prefs_key(name: str) -> str { if name.len == 0 { "overlay" } else { "overlay/$name" } }
+
+fn clamped(value: u32, delta: i64, lo: i64, hi: i64) -> u32 {
+    std.num.min(hi, std.num.max(lo, value.to_i64() + delta)).to_u32()
+}
+
+fn adjust(mut p: Profile, m: Intent) {
+    let k = p.preset.to_u64() - 1
+    match m.action {
+        PRESET => p.preset = m.item.to_u32(),
+        CORNER => p.position = m.item.to_u32(),
+        CHANGE_SCALE => p.scale = clamped(p.scale, m.delta, 50, 250),
+        SIZE_TEXT => p.font = clamped(p.font, m.delta, 10, 40),
+        OPACITY => p.opacity = clamped(p.opacity, m.delta, 0, 100),
+        CUSTOM_X => p.x = clamped(p.x, m.delta, 0, 100),
+        CUSTOM_Y => p.y = clamped(p.y, m.delta, 0, 100),
+        INK => p.text = m.item.to_u32(),
+        BACK => p.back = m.item.to_u32(),
+        FLOW => p.layouts[k].horizontal = !p.layouts[k].horizontal,
+        METRIC => layout_toggle(mut p.layouts[k], m.item.to_u32()),
+        PRIOR | LATER => layout_shift(mut p.layouts[k], m.item, m.action == PRIOR),
+        _ => {},
+    }
+}
+
+fn page_name(page: u32) -> str {
+    match page {
+        0 => "Overview", 1 => "Live Metrics", 2 => "Benchmarks", 3 => "Game History",
+        4 => "Comparisons", 5 => "Overlay Editor", 6 => "Hardware", _ => "Settings",
+    }
+}
+
+fn capture_text(d: Desk) -> str {
+    if d.game.pid == 0 { return "No active game" }
+    if d.denied == 5 { return "Capture access denied" }
+    if d.interrupted { return "Capture interrupted" }
+    if d.denied != 0 { return "Capture unavailable" }
+    if d.saving { return "Saving benchmark" }
+    if d.recording { return "Recording benchmark" }
+    if !d.started { return "Starting capture" }
+    if d.readings.fps == 0.0 { return "Waiting for frames" }
+    if !d.focused { "Monitoring in background" } else { "Monitoring" }
+}
+
+fn status_help(code: u32) -> str {
+    if code == 5 { return "ETW needs Performance Log Users or administrator access. Ask an administrator to grant access, sign out and in, then retry." }
+    if code == 183 { return "Windows reported a trace name conflict. Retry capture. Redline never stops another monitor's trace." }
+    if code == 1450 { return "Windows has no trace slots available. Close an unused tracing tool, then retry." }
+    "PresentMon returned Windows error $code. Confirm the selected game is running, then retry capture."
+}
+
+fn run_date(unix: i64) -> str {
+    if unix <= 0 || unix > 9223372036 { return "Unknown time" }
+    let dt = std.time.utc(std.time.Timestamp { ns: unix * 1000000000 })
+    "${std.time.format_date(dt.date)}  ${std.time.format_time(dt.time)} UTC"
+}
+
+fn shown(s: str) -> str { if s.len == 0 { "Unavailable" } else { s.clone() } }
+
+fn peak(frames: [Frame], first: u64, last: u64) -> u64 {
+    let best = first
+    for i in first..last {
+        let f = frames[i]
+        if (f.flags & GAP) == 0 && (f.dt_us > frames[best].dt_us || frames[best].flags & GAP != 0) { best = i }
+    }
+    best
+}
+
+fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+fn nearest(samples: [Sensor], at: u64) -> Sensor {
+    let best = Sensor {}
+    let delta = 1000001u64
+    for s in samples {
+        let dt = distance(at, s.at_us)
+        if dt < delta { best = s; delta = dt }
+    }
+    best
+}
+
+fn inspect_trace(mut t: Timeline, m: Intent) {
+    let n = t.frames.len()
+    if n == 0 { return }
+    if m.action == INSPECT {
+        let bin = std.num.min(191u64, m.item)
+        let first = bin * n / 192
+        t.selected = peak(t.frames, first, std.num.max(first + 1, (bin + 1) * n / 192))
+    } else if m.action == WORST { t.selected = peak(t.frames, 0, n) }
+    else if m.action == STEP { t.selected = clamped(t.selected.to_u32(), m.delta, 0, n.to_i64() - 1).to_u64() }
+    else if m.action == SPIKE_NEXT {
+        for i in 1u64..(n + 1) {
+            let ix = (t.selected + i) % n
+            if t.frames[ix].flags & SPIKE != 0 { t.selected = ix; break }
+        }
+    }
+    t.pinned = true
+}
+
+fn live_inspect(mut d: Desk, m: Intent) {
+    if !d.frozen.pinned {
+        if d.readings.frames.is_empty() { return }
+        d.frozen.frames = d.readings.frames.clone()
+        d.frozen.sensors = d.readings.sensors.clone()
+        for i in 0u64..d.frozen.sensors.len() { d.frozen.sensors[i].at_us = since(d.frozen.sensors[i].at_us, d.origin) }
+        d.frozen.selected = d.frozen.frames.len() - 1
+        d.frozen.total = d.readings.stats.count + d.readings.stats.gaps
+        d.frozen.offset = since(d.frozen.total, d.frozen.frames.len())
+    }
+    inspect_trace(mut d.frozen, m)
+}

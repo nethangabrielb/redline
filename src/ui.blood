@@ -1,0 +1,939 @@
+namespace redline
+
+// Typography helpers: tabular monospace for all numbers so digits never jitter.
+priv fn f_ui(pt: f32, face: u8) -> ui.Font { ui.Font { size_pt: pt, face } }
+priv fn f_num(pt: f32, face: u8) -> ui.Font { ui.Font { size_pt: pt, face, tabular_digits: true } }
+
+priv fn st_panel(mut v: ui.View<Intent>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(col_panel()), border_w: 1.0, border: .Some(col_border()), radius: 6.0, pad: ui.Insets.all(14.0) })
+}
+
+priv fn st_well(mut v: ui.View<Intent>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.all(8.0) })
+}
+
+priv fn st_label(mut v: ui.View<Intent>, pt: f32, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: f_ui(pt, face) })
+}
+
+priv fn st_num(mut v: ui.View<Intent>, pt: f32, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: f_num(pt, face) })
+}
+
+priv fn st_btn(mut v: ui.View<Intent>, primary: bool, active: bool) -> ui.StyleId {
+    if primary {
+        v.style(ui.Style {
+            bg: .Some(col_red()), hover_bg: .Some(col_red_hover()), pressed_bg: .Some(c_rgb(0xb82c2e, 1.0)),
+            border_w: 1.0, border: .Some(col_red()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0),
+            color: .Some(col_ink()), font: f_ui(12.5, ui.FACE_SEMIBOLD),
+        })
+    } else if active {
+        v.style(ui.Style {
+            bg: .Some(col_red_soft()), hover_bg: .Some(c_rgb(0xd9383a, 0.24)), pressed_bg: .Some(c_rgb(0xd9383a, 0.30)),
+            border_w: 1.0, border: .Some(col_red_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0),
+            color: .Some(col_ink()), font: f_ui(12.5, ui.FACE_SEMIBOLD),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(col_ctrl()), hover_bg: .Some(col_ctrl_hover()), pressed_bg: .Some(col_ctrl_press()),
+            border_w: 1.0, border: .Some(col_border()), hover_border: .Some(col_border_hi()),
+            radius: 4.0, pad: ui.Insets.xy(10.0, 6.0),
+            color: .Some(col_ink()), font: f_ui(12.5, ui.FACE_MEDIUM),
+        })
+    }
+}
+
+priv fn st_btn_sm(mut v: ui.View<Intent>, active: bool) -> ui.StyleId {
+    if active {
+        v.style(ui.Style {
+            bg: .Some(col_red_soft()), hover_bg: .Some(c_rgb(0xd9383a, 0.24)), pressed_bg: .Some(c_rgb(0xd9383a, 0.30)),
+            border_w: 1.0, border: .Some(col_red_border()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0),
+            color: .Some(col_ink()), font: f_num(11.5, ui.FACE_SEMIBOLD),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(col_ctrl()), hover_bg: .Some(col_ctrl_hover()), pressed_bg: .Some(col_ctrl_press()),
+            border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0),
+            color: .Some(col_sub()), hover_color: .Some(col_ink()), font: f_num(11.5, ui.FACE_MEDIUM),
+        })
+    }
+}
+
+priv fn st_btn_danger(mut v: ui.View<Intent>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_rgb(0x4b181b, 1.0)), hover_bg: .Some(c_rgb(0x6b2024, 1.0)), pressed_bg: .Some(col_red()),
+        border_w: 1.0, border: .Some(col_red_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(col_ink()), font: f_ui(12.0, ui.FACE_SEMIBOLD),
+    })
+}
+
+priv fn st_pill(mut v: ui.View<Intent>, bg: ui.Color, border: ui.Color, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: 10.0,
+        pad: ui.Insets.xy(8.0, 3.0), color: .Some(fg), font: f_ui(11.0, ui.FACE_SEMIBOLD),
+    })
+}
+
+priv struct Tile {
+    key: str
+    label: str
+    value: str
+    sub: str = ""
+}
+
+priv struct CompareRow {
+    key: str
+    metric: str
+    va: str
+    vb: str
+    d_abs: str
+    d_pct: str
+}
+
+priv fn draw_metric_tile(mut v: ui.View<Intent>, t: Tile, accent: ui.Color) {
+    let box_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 5.0, pad: ui.Insets.xy(11.0, 9.0) })
+    let lbl_st = st_label(mut v, 11.0, col_muted(), ui.FACE_MEDIUM)
+    let val_st = st_num(mut v, 16.5, accent, ui.FACE_TABULAR_MONO)
+    let sub_st = st_label(mut v, 10.5, col_sub(), ui.FACE_REGULAR)
+    v.col(t.key, ui.Box { style: box_st, gap: 3.0 }) { mut v =>
+        v.text("l", t.label, lbl_st)
+        v.text("v", t.value, val_st)
+        if t.sub.len > 0 { v.text("s", t.sub, sub_st) }
+    }
+}
+
+priv fn stutters_per_min(s: Summary) -> str {
+    if s.elapsed_us == 0 { return "0.0 / min" }
+    let rate = s.stutters.to_f64() * 60000000.0 / s.elapsed_us.to_f64()
+    "${fixed(rate, 1)} / min"
+}
+
+priv fn delta_abs(a: f64, b: f64, unit: str, digits: u64) -> str {
+    if a <= 0.0 || b <= 0.0 { return "—" }
+    let d = b - a
+    let sign = if d > 0.0 { "+" } else { "" }
+    "$sign${fixed(d, digits)}$unit"
+}
+
+priv fn delta_pct(a: f64, b: f64) -> str {
+    if a <= 0.0 || b <= 0.0 { return "—" }
+    let p = (b - a) * 100.0 / a
+    let sign = if p > 0.0 { "+" } else { "" }
+    "$sign${fixed(p, 1)}%"
+}
+
+priv fn delta_color(a: f64, b: f64, higher_better: bool) -> ui.Color {
+    if a <= 0.0 || b <= 0.0 { return col_muted() }
+    let d = b - a
+    if d.abs() < 0.005 { return col_sub() }
+    let good = if higher_better { d > 0.0 } else { d < 0.0 }
+    if good { col_ok() } else { col_red() }
+}
+
+priv fn frame_kind_label(f: Frame) -> str {
+    if (f.flags & LOST) != 0 { return "ETW loss / gap" }
+    if (f.flags & GAP) != 0 || f.dt_us == 0 { return "Capture gap / discontinuity" }
+    if (f.flags & STUTTER) != 0 { return "Stutter event start (v1)" }
+    if (f.flags & SPIKE) != 0 { return "Chained spike (v1)" }
+    "Valid present interval"
+}
+
+priv fn hex_u64(x: u64) -> str {
+    if x == 0 { return "0x0" }
+    let digits = "0123456789abcdef"
+    let buf: Vec<u8> = []
+    let n = x
+    while n > 0 {
+        let lo = n & 15u64
+        buf.push(digits.byte(lo))
+        n = n >> 4
+    }
+    let out = "0x"
+    let i = buf.len()
+    while i > 0 {
+        i -= 1
+        let b = buf[i]
+        if b < 128 { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn timeline_inspect_panel(mut v: ui.View<Intent>, key: str, frames: [Frame], sensors: [Sensor],
+    selected: u64, pinned: bool, offset: u64, total: u64, show_live_controls: bool) {
+    let pnl = st_panel(mut v)
+    let hdr_st = st_label(mut v, 13.5, col_ink(), ui.FACE_SEMIBOLD)
+    let sub_st = st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR)
+    let well = st_well(mut v)
+    let sm_btn = st_btn_sm(mut v, false)
+    let sm_act = st_btn_sm(mut v, true)
+    let peak = timeline_peak_us(frames)
+
+    v.col(key, ui.Box { style: pnl, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.col("titles", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                let title = if show_live_controls {
+                    if pinned { "Frame-Time Timeline  •  Frozen Inspection" } else { "Frame-Time Timeline  •  Live (Primary Swap Chain)" }
+                } else { "Recorded Frame-Time Timeline" }
+                v.text("t", title, hdr_st)
+                let span_note = if frames.len() > 0 {
+                    let first_t = frames[0].at_us
+                    let last_t = frames[frames.len() - 1].at_us
+                    "Frames ${offset + 1}..${offset + frames.len()} of ${std.num.max(total, frames.len())} (${fixed(first_t.to_f64() / 1000000.0, 2)}s–${fixed(last_t.to_f64() / 1000000.0, 2)}s)  •  Ceiling ${fixed(peak.to_f64() / 1000.0, 1)} ms  •  Click or Left/Right/W/N"
+                } else {
+                    "No frame intervals captured yet. Launch or focus a game to begin measuring Present intervals."
+                }
+                v.text("s", span_note, sub_st)
+            }
+            v.row("tools", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if frames.len() > 0 {
+                    v.button_styled("prev", "<", sm_btn, change(STEP, -1))
+                    v.button_styled("next", ">", sm_btn, change(STEP, 1))
+                    v.button_styled("worst", "Worst (W)", sm_btn, intent(WORST))
+                    v.button_styled("spike", "Next Spike (N)", sm_btn, intent(SPIKE_NEXT))
+                    if show_live_controls && pinned {
+                        v.button_styled("resume", "Resume Live (R)", sm_act, intent(RESUME))
+                    }
+                }
+            }
+        }
+
+        // Interactive plot well
+        let plot_w = std.num.max(420.0, v.vp().w - 260.0)
+        v.col("plot_wrap", ui.Box { style: well, gap: 4.0 }) { mut v =>
+            v.row("axis", ui.Box { justify: .SpaceBetween }) { mut v =>
+                v.text("hi", "${fixed(peak.to_f64() / 1000.0, 1)} ms", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                v.text("refs", "Gridlines: 8.3 ms (120 FPS)  •  16.7 ms (60 FPS)  •  33.3 ms (30 FPS)   |   Amber: Gap/Loss   Red: Stutter v1", st_label(mut v, 10.5, col_muted(), ui.FACE_REGULAR))
+            }
+            v.col("hit_area", ui.Box { gap: 2.0 }) { mut v =>
+                v.canvas("trace", ui.Size { w: plot_w, h: 168.0 }) { mut c, _ =>
+                    paint_timeline(frames, selected, pinned, mut c)
+                }
+                v.canvas("marks", ui.Size { w: plot_w, h: 14.0 }) { mut c, _ =>
+                    paint_markers(frames, selected, pinned, mut c)
+                }
+            }
+            v.on_input(|move e| {
+                if e.kind is .Down { button: .Left, .. } && e.rect.w > 1.0 {
+                    let frac = ui.clamp01((e.x - e.rect.x) / e.rect.w)
+                    let bin = std.num.min(191u64, (frac * 192.0).to_u64())
+                    return ui.Reply.Send(pick(INSPECT, bin))
+                }
+                ui.Reply.Pass
+            })
+        }
+
+        // Keyboard inspection shortcuts when timeline has frames.
+        if frames.len() > 0 {
+            v.key(ui.KeyIn.Left, ui.Mods {}, change(STEP, -1))
+            v.key(ui.KeyIn.Right, ui.Mods {}, change(STEP, 1))
+            v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods {}, intent(WORST))
+            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, intent(SPIKE_NEXT))
+            if show_live_controls && pinned {
+                v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, intent(RESUME))
+            }
+        }
+
+        // Selected frame raw timing + gap/chain + nearest 1 Hz sensor inspection
+        if pinned && selected < frames.len() {
+            let f = frames[selected]
+            let prev_f = if selected > 0 { frames[selected - 1] } else { Frame {} }
+            let is_gap = layer_break(prev_f, f)
+            let dt_ms = if is_gap { "Gap / Excluded" } else { "${fixed(f.dt_us.to_f64() / 1000.0, 3)} ms" }
+            let inst_fps = if is_gap || f.dt_us == 0 { "—" } else { "${fixed(1000000.0 / f.dt_us.to_f64(), 1)} FPS" }
+            let rel_s = "${fixed(f.at_us.to_f64() / 1000000.0, 3)} s"
+            let ns = nearest(sensors, f.at_us)
+            let has_sensor = ns.at_us > 0 || ns.cpu >= 0.0 || ns.gpu >= 0.0 || ns.ram >= 0
+
+            let insp_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_red_border()), radius: 5.0, pad: ui.Insets.all(10.0) })
+            v.col("inspector", ui.Box { style: insp_st, gap: 6.0 }) { mut v =>
+                v.row("insp_h", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("it", "Selected Sample #${offset + selected + 1}  •  ${frame_kind_label(f)}", st_label(mut v, 12.0, col_ink(), ui.FACE_SEMIBOLD))
+                    v.text("ic", "PID ${f.pid}  •  Swap Chain ${hex_u64(f.chain)}  •  Offset $rel_s", st_num(mut v, 11.0, col_muted(), ui.FACE_TABULAR_MONO))
+                }
+                v.grid("insp_grid", ui.Box { gap: 8.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                    draw_metric_tile(mut v, Tile { key: "raw_dt", label: "Raw Frame Interval", value: dt_ms, sub: inst_fps }, if is_gap { col_warn() } else if (f.flags & (STUTTER | SPIKE)) != 0 { col_red() } else { col_ink() })
+                    draw_metric_tile(mut v, Tile { key: "s_cpu", label: "Nearest CPU (1 Hz)", value: value_text(ns.cpu, "%", 0), sub: if ns.cpu_mhz >= 0.0 { "${fixed(ns.cpu_mhz / 1000.0, 2)} GHz" } else { "Clock unavailable" } }, col_blue())
+                    draw_metric_tile(mut v, Tile { key: "s_gpu", label: "Nearest GPU (1 Hz)", value: value_text(ns.gpu, "%", 0), sub: if ns.gpu_c >= 0.0 { "${fixed(ns.gpu_c, 0)}°C  ${if ns.gpu_mhz >= 0.0 { "${fixed(ns.gpu_mhz, 0)} MHz" } else { "" }}" } else { "Temp unavailable" } }, col_ok())
+                    draw_metric_tile(mut v, Tile { key: "s_mem", label: "Nearest Memory (1 Hz)", value: memory_text(ns.vram, ns.vram_total), sub: if ns.ram >= 0 { "RAM ${memory_text(ns.ram, ns.ram_total)}" } else { "RAM unavailable" } }, col_sub())
+                }
+                let sensor_note = if has_sensor {
+                    let diff_ms = distance(f.at_us, ns.at_us).to_f64() / 1000.0
+                    "Nearest 1-second hardware sample is ${fixed(diff_ms, 0)} ms from this frame. Sensor samples are 1 Hz context only — a coincident reading does not prove causation."
+                } else {
+                    "No 1-second hardware sample within 1.0 s of this frame. Coincident hardware values never prove causation."
+                }
+                v.text("note", sensor_note, st_label(mut v, 10.5, col_muted(), ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+// Left navigation rail (compact graphite bar with restrained red active stripe).
+priv fn draw_rail(d: Desk, mut v: ui.View<Intent>) {
+    let rail_st = v.style(ui.Style { bg: .Some(col_rail()), border_w: 1.0, border: .Some(col_border()), pad: ui.Insets.xy(10.0, 12.0) })
+    let brand_st = st_label(mut v, 15.0, col_ink(), ui.FACE_BOLD)
+    let ver_st = st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO)
+    let dot_col = if d.recording { col_red() } else if d.denied != 0 || d.interrupted { col_warn() } else if d.game.pid != 0 && d.started { col_ok() } else { col_muted() }
+
+    v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 196.0 }, h: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.col("top", ui.Box { gap: 12.0 }) { mut v =>
+            v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 5.0 })
+                v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 } })
+                v.text("name", "REDLINE", brand_st)
+                v.text("v", "1.0", ver_st)
+            }
+            v.col("nav", ui.Box { gap: 3.0 }) { mut v =>
+                for p in 0u32..8 {
+                    let active = d.page == p && !d.choosing
+                    let item_st = if active {
+                        v.style(ui.Style {
+                            bg: .Some(col_red_soft()), hover_bg: .Some(c_rgb(0xd9383a, 0.22)),
+                            border_w: 1.0, border: .Some(col_red_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 7.0),
+                            color: .Some(col_ink()), font: f_ui(12.5, ui.FACE_SEMIBOLD),
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(ui.Color.clear()), hover_bg: .Some(col_ctrl()), pressed_bg: .Some(col_ctrl_press()),
+                            radius: 4.0, pad: ui.Insets.xy(10.0, 7.0),
+                            color: .Some(col_sub()), hover_color: .Some(col_ink()), font: f_ui(12.5, ui.FACE_MEDIUM),
+                        })
+                    }
+                    v.button_box("n_$p", page_name(p), .Fill, .Hug, item_st, pick(NAV, p.to_u64()))
+                }
+            }
+        }
+
+        v.col("bottom", ui.Box { gap: 8.0 }) { mut v =>
+            let target_box = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 5.0, pad: ui.Insets.all(9.0) })
+            v.col("target_card", ui.Box { style: target_box, gap: 4.0 }) { mut v =>
+                v.text("tl", if d.manual { "TARGET (MANUAL)" } else { "TARGET (AUTO)" }, st_label(mut v, 10.0, col_muted(), ui.FACE_SEMIBOLD))
+                v.text("tn", if d.game.pid != 0 { d.game.name } else { "No game active" }, st_label(mut v, 12.0, col_ink(), ui.FACE_SEMIBOLD))
+                v.text("ts", capture_text(d), st_label(mut v, 10.5, dot_col, ui.FACE_MEDIUM))
+                v.button_box("pick", "Select Game...", .Fill, .Hug, st_btn_sm(mut v, false), intent(CHOOSE))
+            }
+            let ov_lbl = if d.visible { "Hide Overlay (${key_label(d.prefs.keys[0])})" } else { "Show Overlay (${key_label(d.prefs.keys[0])})" }
+            v.button_box("ov_btn", ov_lbl, .Fill, .Hug, st_btn(mut v, false, d.visible), intent(TOGGLE_OVERLAY))
+            let b_lbl = if d.recording { "Stop Benchmark (${key_label(d.prefs.keys[6])})" } else { "Start Benchmark (${key_label(d.prefs.keys[6])})" }
+            v.button_box("b_btn", b_lbl, .Fill, .Hug, st_btn(mut v, d.recording, false), intent(TOGGLE_BENCH))
+            v.row("win_acts", ui.Box { gap: 6.0 }) { mut v =>
+                v.button_box("tray_btn", "To Tray", .Fill, .Hug, st_btn_sm(mut v, false), intent(CLOSE_DASH))
+                v.button_box("quit_btn", "Quit", .Hug, .Hug, st_btn_danger(mut v), intent(QUIT_APP))
+            }
+        }
+    }
+}
+
+priv fn draw_banners(d: Desk, mut v: ui.View<Intent>) {
+    if d.denied != 0 {
+        let st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
+        v.row("b_denied", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.col("m", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("h", if d.denied == 5 { "ETW Capture Permission Required (Win32 Error 5)" } else { "Capture Unavailable (Win32 Error ${d.denied})" }, st_label(mut v, 12.5, col_warn(), ui.FACE_SEMIBOLD))
+                v.text("p", status_help(d.denied), st_label(mut v, 11.5, col_ink(), ui.FACE_REGULAR))
+            }
+            v.button_styled("retry", "Retry Capture", st_btn(mut v, false, false), intent(RETRY_CAPTURE))
+        }
+    }
+    if d.db_error.len > 0 {
+        let st = v.style(ui.Style { bg: .Some(col_red_soft()), border_w: 1.0, border: .Some(col_red_border()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
+        v.row("b_db", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.col("m", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("h", "Storage Unavailable — Live Monitoring Continues (Unsaved)", st_label(mut v, 12.5, col_red(), ui.FACE_SEMIBOLD))
+                v.text("p", d.db_error, st_label(mut v, 11.5, col_ink(), ui.FACE_REGULAR))
+            }
+            v.button_styled("retry_db", "Retry Storage", st_btn(mut v, false, false), intent(RETRY_STORAGE))
+        }
+    }
+    if d.no_layer {
+        let st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.xy(12.0, 8.0) })
+        v.row("b_layer_row", ui.Box { style: st }) { mut v =>
+            v.text("b_layer", "Overlay surface could not display for this window. Background monitoring and benchmarks continue normally.", st_label(mut v, 11.5, col_warn(), ui.FACE_MEDIUM))
+        }
+    }
+    if d.toast.len > 0 {
+        let bg = if d.alert { col_warn_soft() } else { col_ok_soft() }
+        let br = if d.alert { col_warn() } else { col_ok() }
+        let st = v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(br), radius: 5.0, pad: ui.Insets.xy(12.0, 8.0) })
+        v.row("b_toast", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("tm", d.toast, st_label(mut v, 12.0, col_ink(), ui.FACE_MEDIUM))
+            v.row("ta", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                if d.last_run > 0 {
+                    v.button_styled("open_last", "Open Report", st_btn_sm(mut v, true), pick(GO_REPORT, d.last_run.to_u64()))
+                }
+                v.button_styled("dismiss", "Dismiss", st_btn_sm(mut v, false), intent(RESET_BANNER))
+            }
+        }
+    }
+}
+
+priv fn draw_overview(d: Desk, mut v: ui.View<Intent>) {
+    let pnl = st_panel(mut v)
+    let r = d.readings
+    let t = if d.recording { r.bench } else { r.stats }
+    let approx = if r.approximate { "~" } else { "" }
+
+    // Hero telemetry strip
+    v.row("hero", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+        v.row("fps_block", ui.Box { w: .Hug, align: .Baseline, gap: 12.0 }) { mut v =>
+            let fps_str = if r.fps > 0.0 { fixed(r.fps, 0) } else { "—" }
+            v.text("fps_val", fps_str, st_num(mut v, 44.0, if r.fps > 0.0 { col_ink() } else { col_muted() }, ui.FACE_TABULAR_MONO))
+            v.col("fps_meta", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                v.text("unit", "PRESENT FPS", st_label(mut v, 11.0, col_red(), ui.FACE_BOLD))
+                v.text("ms", "Frame Time: ${interval_text(r.ms)}", st_num(mut v, 13.0, col_sub(), ui.FACE_TABULAR_MONO))
+                v.text("chain", "Primary swap chain  •  ${capture_text(d)}", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+            }
+        }
+        v.col("game_block", ui.Box { w: .Hug, align: .End, gap: 6.0 }) { mut v =>
+            let res = if d.game.width > 0 && d.game.height > 0 { "${d.game.width} × ${d.game.height}" } else { "Resolution pending" }
+            let gtitle = if d.game.pid != 0 { "${d.game.name}  (PID ${d.game.pid})" } else { "Waiting for a game..." }
+            v.text("gt", gtitle, st_label(mut v, 13.5, col_ink(), ui.FACE_SEMIBOLD))
+            v.text("gs", "$res  •  Preset: ${action_label(d.style.preset + 1)}  •  ${if d.recording { "REC ${clock_text(r.elapsed)}" } else { "Session ${clock_text(r.duration)}" }}", st_num(mut v, 11.5, col_sub(), ui.FACE_TABULAR_MONO))
+            v.row("q_acts", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("ov", if d.visible { "Hide Overlay" } else { "Show Overlay" }, st_btn(mut v, false, d.visible), intent(TOGGLE_OVERLAY))
+                v.button_styled("bm", if d.recording { "Stop Benchmark" } else { "Start Benchmark" }, st_btn(mut v, d.recording, false), intent(TOGGLE_BENCH))
+                v.button_styled("ch", "Select Game", st_btn(mut v, false, false), intent(CHOOSE))
+            }
+        }
+    }
+
+    // Core pacing KPIs
+    v.grid("kpis", ui.Box { gap: 8.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        draw_metric_tile(mut v, Tile { key: "avg", label: "Average FPS", value: fps_text(t.avg), sub: "${t.count} valid frames" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l1", label: "1% Low", value: "$approx${low_text(t.low1)}", sub: if t.count < 100 { "Need 100 frames" } else { "Slowest 1%" } }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l01", label: "0.1% Low", value: "$approx${low_text(t.low01)}", sub: if t.count < 1000 { "Need 1,000 frames" } else { "Slowest 0.1%" } }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "p99", label: "p99 Frame Time", value: interval_text(t.p99), sub: "Median ${interval_text(t.median)}" }, col_sub())
+        draw_metric_tile(mut v, Tile { key: "stut", label: "Stutters (v1)", value: "${t.stutters}", sub: stutters_per_min(t) }, if t.stutters > 0 { col_red() } else { col_ok() })
+        draw_metric_tile(mut v, Tile { key: "gaps", label: "Capture Gaps", value: "${t.gaps}", sub: if t.lost > 0 { "${t.lost} loss markers" } else if t.gaps > 0 { "Discontinuities" } else { "Clean stream" } }, if t.gaps > 0 { col_warn() } else { col_ok() })
+    }
+
+    // Main interactive timeline
+    let frames = if d.frozen.pinned { d.frozen.frames.view_of() } else { r.frames.view_of() }
+    let sensors = if d.frozen.pinned { d.frozen.sensors.view_of() } else { r.sensors.view_of() }
+    let total = if d.frozen.pinned { d.frozen.total } else { r.stats.count + r.stats.gaps }
+    let off = if d.frozen.pinned { d.frozen.offset } else { since(total, frames.len()) }
+    timeline_inspect_panel(mut v, "ov_tl", frames, sensors, d.frozen.selected, d.frozen.pinned, off, total, true)
+
+    // Quick Hardware + Recent Saved Runs row
+    v.grid("lower", ui.Box { gap: 10.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.4 }]) { mut v =>
+        let s = r.sensor
+        v.col("hw_card", ui.Box { style: pnl, gap: 8.0 }) { mut v =>
+            v.row("hh", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("ht", "Live Hardware (1 Hz)", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+                v.button_styled("go_hw", "Details", st_btn_sm(mut v, false), pick(NAV, HARDWARE.to_u64()))
+            }
+            v.grid("hw_g", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                draw_metric_tile(mut v, Tile { key: "c", label: "CPU Load", value: value_text(s.cpu, "%", 0), sub: if s.cpu_mhz >= 0.0 { "${fixed(s.cpu_mhz / 1000.0, 2)} GHz" } else { shown(r.hardware.cpu) } }, col_blue())
+                draw_metric_tile(mut v, Tile { key: "g", label: "GPU Load", value: value_text(s.gpu, "%", 0), sub: if s.gpu_c >= 0.0 { "${fixed(s.gpu_c, 0)}°C" } else { shown(r.hardware.gpu) } }, col_ok())
+                draw_metric_tile(mut v, Tile { key: "v", label: "VRAM", value: memory_text(s.vram, s.vram_total), sub: if s.gpu_w >= 0.0 { "${fixed(s.gpu_w, 0)} W" } else { "Power unavailable" } }, col_sub())
+                draw_metric_tile(mut v, Tile { key: "m", label: "System RAM", value: memory_text(s.ram, s.ram_total), sub: if s.working_set >= 0 { "Game ${memory_text(s.working_set, -1)}" } else { "No game process" } }, col_sub())
+            }
+        }
+
+        v.col("rec_card", ui.Box { style: pnl, gap: 8.0 }) { mut v =>
+            v.row("rh", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("rt", "Recent Saved Runs", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+                v.button_styled("go_hist", "All History", st_btn_sm(mut v, false), pick(NAV, HISTORY.to_u64()))
+            }
+            if d.library.recent.is_empty() {
+                v.text("empty", "No saved sessions or benchmarks yet. Play a game or press ${key_label(d.prefs.keys[6])} to record a benchmark.", st_label(mut v, 12.0, col_muted(), ui.FACE_REGULAR))
+            } else {
+                let lim = std.num.min(4u64, d.library.recent.len())
+                for i in 0u64..lim {
+                    let run = d.library.recent[i]
+                    let row_st = v.style(ui.Style { bg: .Some(col_well()), hover_bg: .Some(col_ctrl()), border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 7.0) })
+                    v.row_ix(i, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.on_click(pick(GO_REPORT, run.id.to_u64()))
+                        v.col("info", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                            let tag = if run.benchmark { "BENCHMARK" } else { "SESSION" }
+                            let intr = if run.interrupted { "  •  INTERRUPTED" } else { "" }
+                            v.text("g", "${run.game}  [$tag$intr]", st_label(mut v, 12.0, col_ink(), ui.FACE_SEMIBOLD))
+                            v.text("d", "${run_date(run.started)}  •  ${clock_text(run.duration_us)}", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                        }
+                        v.text("f", "${fps_text(run.stats.avg)} FPS  •  1% ${low_text(run.stats.low1)}", st_num(mut v, 12.0, col_sub(), ui.FACE_TABULAR_MONO))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_live(d: Desk, mut v: ui.View<Intent>) {
+    let pnl = st_panel(mut v)
+    let r = d.readings
+    let t = if d.recording { r.bench } else { r.stats }
+    let approx = if r.approximate { "~" } else { "" }
+
+    v.row("live_hdr", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        v.col("l", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("t", if d.game.pid != 0 { "${d.game.name}  •  Live Metrics" } else { "Live Metrics  •  No Active Game" }, st_label(mut v, 15.0, col_ink(), ui.FACE_BOLD))
+            let note = if r.approximate {
+                "${capture_text(d)}  •  Live lows/percentiles marked ~ use bounded histogram bins; exact values compute on save."
+            } else {
+                "${capture_text(d)}  •  Present FPS from primary swap chain. Overlay ${if d.visible { "visible" } else { "hidden" }}."
+            }
+            v.text("s", note, st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
+        }
+        v.row("r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("fps", if r.fps > 0.0 { "${fixed(r.fps, 1)} FPS" } else { "— FPS" }, st_num(mut v, 24.0, col_ink(), ui.FACE_TABULAR_MONO))
+            v.text("ms", interval_text(r.ms), st_num(mut v, 15.0, col_sub(), ui.FACE_TABULAR_MONO))
+        }
+    }
+
+    // Complete frame pacing table
+    v.grid("stats_grid", ui.Box { gap: 8.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        draw_metric_tile(mut v, Tile { key: "avg", label: "Avg FPS", value: fps_text(t.avg), sub: "${t.count} frames" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l1", label: "1% Low", value: "$approx${low_text(t.low1)}", sub: "Slowest 1%" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l01", label: "0.1% Low", value: "$approx${low_text(t.low01)}", sub: "Slowest 0.1%" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "med", label: "Median", value: interval_text(t.median), sub: "p95 ${interval_text(t.p95)}" }, col_sub())
+        draw_metric_tile(mut v, Tile { key: "p99", label: "p99 / p99.9", value: interval_text(t.p99), sub: "p99.9 ${interval_text(t.p999)}" }, col_sub())
+        draw_metric_tile(mut v, Tile { key: "wst", label: "Worst / Jitter", value: interval_text(t.worst), sub: "σ ${interval_text(t.jitter)}" }, if t.worst > 50.0 { col_red() } else { col_sub() })
+    }
+
+    // Interactive frame-time timeline
+    let frames = if d.frozen.pinned { d.frozen.frames.view_of() } else { r.frames.view_of() }
+    let sensors = if d.frozen.pinned { d.frozen.sensors.view_of() } else { r.sensors.view_of() }
+    let total = if d.frozen.pinned { d.frozen.total } else { r.stats.count + r.stats.gaps }
+    let off = if d.frozen.pinned { d.frozen.offset } else { since(total, frames.len()) }
+    timeline_inspect_panel(mut v, "live_tl", frames, sensors, d.frozen.selected, d.frozen.pinned, off, total, true)
+
+    // Live hardware telemetry strip (only show supported optional sensors)
+    let s = r.sensor
+    v.col("live_hw", ui.Box { style: pnl, gap: 10.0 }) { mut v =>
+        v.text("h", "Aligned Hardware Readings (1 Hz polling)", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+        v.grid("g", ui.Box { gap: 8.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+            draw_metric_tile(mut v, Tile { key: "cpu", label: "CPU Utilization", value: value_text(s.cpu, "%", 1), sub: if s.cpu_mhz >= 0.0 { "${fixed(s.cpu_mhz / 1000.0, 2)} GHz" } else { "Clock unavailable" } }, col_blue())
+            draw_metric_tile(mut v, Tile { key: "gpu", label: "GPU Utilization", value: value_text(s.gpu, "%", 0), sub: if s.gpu_mhz >= 0.0 { "Core ${fixed(s.gpu_mhz, 0)} MHz" } else { "Clock unavailable" } }, col_ok())
+            draw_metric_tile(mut v, Tile { key: "vram", label: "Dedicated VRAM", value: memory_text(s.vram, s.vram_total), sub: if s.shared >= 0 { "Shared ${memory_text(s.shared, -1)}" } else { "" } }, col_sub())
+            draw_metric_tile(mut v, Tile { key: "ram", label: "System RAM", value: memory_text(s.ram, s.ram_total), sub: if s.working_set >= 0 { "Process ${memory_text(s.working_set, -1)}" } else { "" } }, col_sub())
+        }
+        // Optional temperature/clock/power row: only render values where hardware reports them (>= 0).
+        let has_opt = s.gpu_c >= 0.0 || s.gpu_w >= 0.0 || s.gpu_mem_mhz >= 0.0 || s.cpu_c >= 0.0 || s.cpu_w >= 0.0
+        if has_opt {
+            v.row("opt", ui.Box { gap: 8.0 }) { mut v =>
+                if s.gpu_c >= 0.0 { draw_metric_tile(mut v, Tile { key: "gc", label: "GPU Temp", value: "${fixed(s.gpu_c, 0)}°C" }, col_warn()) }
+                if s.gpu_w >= 0.0 { draw_metric_tile(mut v, Tile { key: "gw", label: "GPU Power", value: "${fixed(s.gpu_w, 1)} W" }, col_sub()) }
+                if s.gpu_mem_mhz >= 0.0 { draw_metric_tile(mut v, Tile { key: "gm", label: "GPU Memory Clock", value: "${fixed(s.gpu_mem_mhz, 0)} MHz" }, col_sub()) }
+                if s.cpu_c >= 0.0 { draw_metric_tile(mut v, Tile { key: "cc", label: "CPU Temp", value: "${fixed(s.cpu_c, 0)}°C" }, col_warn()) }
+                if s.cpu_w >= 0.0 { draw_metric_tile(mut v, Tile { key: "cw", label: "CPU Power", value: "${fixed(s.cpu_w, 1)} W" }, col_sub()) }
+            }
+        }
+        draw_core_bars(d, s, mut v)
+    }
+}
+
+priv fn draw_core_bars(d: Desk, s: Sensor, mut v: ui.View<Intent>) {
+    let n = std.num.min(s.core_count.to_u64(), 128u64)
+    if n == 0 {
+        v.text("no_cores", "Per-core CPU telemetry will appear once the sensor worker samples.", st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
+        return
+    }
+    let page_sz = 16u64
+    let pages = (n + page_sz - 1) / page_sz
+    let page = std.num.min(d.cores, if pages > 0 { pages - 1 } else { 0 })
+    let start = page * page_sz
+    let end = std.num.min(n, start + page_sz)
+
+    v.col("cores_wrap", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("ch", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("ct", "Per-Core CPU Load (${start}..${end - 1} of $n logical cores)", st_label(mut v, 11.5, col_sub(), ui.FACE_SEMIBOLD))
+            if pages > 1 {
+                v.row("cp", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    v.button_styled("prev_c", "Prev", st_btn_sm(mut v, false), change(PAGE_CORES, -1))
+                    v.text("pg", "${page + 1} / $pages", st_num(mut v, 11.0, col_muted(), ui.FACE_TABULAR_MONO))
+                    v.button_styled("next_c", "Next", st_btn_sm(mut v, false), change(PAGE_CORES, 1))
+                }
+            }
+        }
+        v.grid("cg", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+            for i in start..end {
+                let pct = s.cores[i]
+                let pct_f = if pct < 0 { 0.0 } else { std.num.min(100.0, pct.to_f32()) }
+                let cell_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0) })
+                v.col_ix(i, ui.Box { style: cell_st, gap: 4.0 }) { mut v =>
+                    v.row("top", ui.Box { justify: .SpaceBetween }) { mut v =>
+                        v.text("id", "C$i", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                        v.text("val", if pct < 0 { "—" } else { "$pct%" }, st_num(mut v, 11.0, if pct >= 85 { col_red() } else { col_ink() }, ui.FACE_TABULAR_MONO))
+                    }
+                    let bar_w = std.num.max(2.0, pct_f * 1.1)
+                    let track_st = v.style(ui.Style { bg: .Some(col_grid()), radius: 2.0 })
+                    let fill_st = v.style(ui.Style { bg: .Some(if pct >= 85 { col_red() } else { col_blue() }), radius: 2.0 })
+                    v.row("tr", ui.Box { style: track_st, h: .Fixed { pt: 4.0 } }) { mut v =>
+                        if pct > 0 { v.rect("fl", ui.Box { style: fill_st, w: .Fixed { pt: bar_w }, h: .Fixed { pt: 4.0 } }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Shared report detail view for both Benchmarks and Game History.
+priv fn draw_report_detail(d: Desk, mut v: ui.View<Intent>) {
+    let run = d.library.report
+    let pnl = st_panel(mut v)
+    let tr = d.library.trace
+    let s = run.stats
+
+    v.row("rep_hdr", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        v.col("l", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.button_styled("back", "← Back", st_btn_sm(mut v, false), intent(RETURN_LIST))
+                v.text("g", run.game, st_label(mut v, 16.0, col_ink(), ui.FACE_BOLD))
+                let kind_p = st_pill(mut v, if run.benchmark { col_red_soft() } else { col_ctrl() }, if run.benchmark { col_red_border() } else { col_border() }, col_ink())
+                v.text("k", if run.benchmark { "BENCHMARK" } else { "SESSION" }, kind_p)
+                if run.interrupted {
+                    v.text("intr", "INTERRUPTED", st_pill(mut v, col_warn_soft(), col_warn(), col_warn()))
+                }
+            }
+            let res = if run.width > 0 && run.height > 0 { "${run.width} × ${run.height}" } else { "Resolution unavailable" }
+            v.text("meta", "${run_date(run.started)}  •  Duration ${clock_text(run.duration_us)}  •  $res  •  Driver ${shown(run.hardware.driver)}", st_num(mut v, 11.5, col_sub(), ui.FACE_TABULAR_MONO))
+            v.text("hw", "CPU: ${shown(run.hardware.cpu)}   |   GPU: ${shown(run.hardware.gpu)}", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            v.button_styled("ca", "Compare A", st_btn_sm(mut v, d.library.left.id == run.id), pick(COMPARE_A, run.id.to_u64()))
+            v.button_styled("cb", "Compare B", st_btn_sm(mut v, d.library.right.id == run.id), pick(COMPARE_B, run.id.to_u64()))
+            if d.library.deleting == run.id {
+                v.button_styled("conf", "Confirm Delete", st_btn_danger(mut v), intent(CONFIRM_DELETE))
+                v.button_styled("canc", "Cancel", st_btn_sm(mut v, false), intent(CANCEL_DELETE))
+            } else {
+                v.button_styled("del", "Delete", st_btn_sm(mut v, false), pick(DELETE_RUN, run.id.to_u64()))
+            }
+        }
+    }
+
+    // Exact saved statistics grid
+    v.grid("rep_stats", ui.Box { gap: 8.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        draw_metric_tile(mut v, Tile { key: "avg", label: "Average FPS", value: fps_text(s.avg), sub: "${s.count} valid frames" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l1", label: "1% Low", value: low_text(s.low1), sub: "Exact saved tail" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "l01", label: "0.1% Low", value: low_text(s.low01), sub: "Exact saved tail" }, col_ink())
+        draw_metric_tile(mut v, Tile { key: "med", label: "Median / p95", value: interval_text(s.median), sub: "p95 ${interval_text(s.p95)}" }, col_sub())
+        draw_metric_tile(mut v, Tile { key: "p99", label: "p99 / p99.9", value: interval_text(s.p99), sub: "p99.9 ${interval_text(s.p999)}  •  Max ${interval_text(s.worst)}" }, col_sub())
+        draw_metric_tile(mut v, Tile { key: "sg", label: "Stutters / Gaps", value: "${s.stutters}  /  ${s.gaps}", sub: "${stutters_per_min(s)}  •  ${s.lost} loss" }, if s.stutters > 0 || s.gaps > 0 { col_warn() } else { col_ok() })
+    }
+
+    // Paged raw frame-time timeline
+    timeline_inspect_panel(mut v, "rep_tl", tr.frames.view_of(), tr.sensors.view_of(), tr.selected, tr.pinned, tr.offset, tr.total, false)
+
+    // Trace paging bar (for runs > 1024 frames) with exact visible-page summary
+    if tr.total > 1024 {
+        let pg_sum = stats_final(tr.frames.view_of())
+        v.row("trace_pg", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("info", "Page ${tr.offset + 1}..${tr.offset + tr.frames.len()} of ${tr.total}  •  Page AVG ${fps_text(pg_sum.avg)} FPS  •  p99 ${interval_text(pg_sum.p99)}", st_num(mut v, 11.5, col_sub(), ui.FACE_TABULAR_MONO))
+            v.row("btns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("first", "First", st_btn_sm(mut v, false), change(PAGE_TRACE, -1000000))
+                v.button_styled("prev", "Prev 1024", st_btn_sm(mut v, false), change(PAGE_TRACE, -1024))
+                v.button_styled("next", "Next 1024", st_btn_sm(mut v, false), change(PAGE_TRACE, 1024))
+                v.button_styled("last", "Last", st_btn_sm(mut v, false), intent(LAST_PAGE))
+            }
+        }
+    }
+
+    // Aligned 1 Hz sensor plot
+    let plot_w = std.num.max(420.0, v.vp().w - 260.0)
+    let first_us = if tr.frames.len() > 0 { tr.frames[0].at_us } else { 0u64 }
+    let last_us = if tr.frames.len() > 0 { tr.frames[tr.frames.len() - 1].at_us } else { run.duration_us }
+    let cur_us = if tr.pinned && tr.selected < tr.frames.len() { tr.frames[tr.selected].at_us } else { 0u64 }
+    v.col("rep_sens", ui.Box { style: pnl, gap: 8.0 }) { mut v =>
+        v.row("sh", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("st", "Aligned 1 Hz Hardware Sensors", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+            v.text("leg", "Blue: CPU %   •   Green: GPU %   •   Amber: GPU °C (0–100 scale)   •   1-second sampling interval", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+        }
+        if tr.sensors.is_empty() {
+            v.text("no_s", "No 1-second hardware samples were recorded inside this timeline window.", st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
+        } else {
+            v.col("sw", ui.Box { style: st_well(mut v) }) { mut v =>
+                v.canvas("sens_plot", ui.Size { w: plot_w, h: 96.0 }) { mut c, _ =>
+                    paint_sensors(tr.sensors.view_of(), first_us, last_us, cur_us, tr.pinned, mut c)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_runs_list(d: Desk, benchmarks_only: bool, mut v: ui.View<Intent>) {
+    if d.library.report.id > 0 {
+        draw_report_detail(d, mut v)
+        return
+    }
+    let pnl = st_panel(mut v)
+    let title = if benchmarks_only { "Benchmarks" } else { "Game History" }
+    let subtitle = if benchmarks_only {
+        "Explicitly recorded benchmark intervals (Alt+B). Exact final lows, stutters and raw frame-time timelines."
+    } else {
+        "Automatic sessions and benchmarks grouped by game. Revisit any timeline without relaunching the game."
+    }
+
+    v.col("list_hdr", ui.Box { style: pnl, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("h", title, st_label(mut v, 15.0, col_ink(), ui.FACE_BOLD))
+                v.text("s", subtitle, st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
+            }
+            if d.library.filter.len > 0 {
+                v.button_styled("clr_f", "Show All Games", st_btn_sm(mut v, true), intent(CLEAR_FILTER))
+            }
+        }
+        // Game grouping filter strip
+        if !d.library.games.is_empty() {
+            v.row("games_strip", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("g_all", "All Games", st_btn_sm(mut v, d.library.filter.len == 0), intent(CLEAR_FILTER))
+                let lim = std.num.min(8u64, d.library.games.len())
+                for i in 0u64..lim {
+                    let gname = d.library.games[i]
+                    v.button_styled("g_$i", gname, st_btn_sm(mut v, d.library.filter == gname), pick(FILTER, i))
+                }
+            }
+        }
+    }
+
+    v.col("rows_panel", ui.Box { style: pnl, gap: 8.0 }) { mut v =>
+        if d.library.rows.is_empty() {
+            let msg = if benchmarks_only {
+                "No saved benchmarks found. Press ${key_label(d.prefs.keys[6])} while a game is running to start and stop a benchmark."
+            } else if !d.prefs.history {
+                "Automatic session history is currently disabled in Settings. Saved benchmarks still appear here."
+            } else {
+                "No saved runs recorded yet. Launch a game to start capturing automatically."
+            }
+            v.text("empty", msg, st_label(mut v, 12.5, col_muted(), ui.FACE_REGULAR))
+        } else {
+            for i in 0u64..d.library.rows.len() {
+                let run = d.library.rows[i]
+                let row_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
+                v.row_ix(i, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.col("left", ui.Box { gap: 3.0 }) { mut v =>
+                        v.row("l1", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("gm", run.game, st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+                            v.text("kd", if run.benchmark { "BENCHMARK" } else { "SESSION" }, st_pill(mut v, if run.benchmark { col_red_soft() } else { col_ctrl() }, if run.benchmark { col_red_border() } else { col_border() }, col_ink()))
+                            if run.interrupted { v.text("in", "INTERRUPTED", st_pill(mut v, col_warn_soft(), col_warn(), col_warn())) }
+                        }
+                        let res = if run.width > 0 && run.height > 0 { "${run.width}×${run.height}" } else { "—" }
+                        v.text("l2", "${run_date(run.started)}  •  ${clock_text(run.duration_us)}  •  $res  •  v${shown(run.hardware.driver)}", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                    }
+                    v.row("right", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        v.col("nums", ui.Box { w: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                            v.text("f1", "AVG ${fps_text(run.stats.avg)}  •  1% ${low_text(run.stats.low1)}  •  0.1% ${low_text(run.stats.low01)}", st_num(mut v, 12.0, col_ink(), ui.FACE_TABULAR_MONO))
+                            v.text("f2", "p99 ${interval_text(run.stats.p99)}  •  ${run.stats.stutters} stutters  •  ${run.stats.gaps} gaps", st_num(mut v, 10.5, col_muted(), ui.FACE_TABULAR_MONO))
+                        }
+                        v.button_styled("op", "Open", st_btn_sm(mut v, false), pick(LOAD_RUN, run.id.to_u64()))
+                        v.button_styled("ca", "A", st_btn_sm(mut v, d.library.left.id == run.id), pick(COMPARE_A, run.id.to_u64()))
+                        v.button_styled("cb", "B", st_btn_sm(mut v, d.library.right.id == run.id), pick(COMPARE_B, run.id.to_u64()))
+                        if d.library.deleting == run.id {
+                            v.button_styled("ok", "Confirm", st_btn_danger(mut v), intent(CONFIRM_DELETE))
+                            v.button_styled("no", "Cancel", st_btn_sm(mut v, false), intent(CANCEL_DELETE))
+                        } else {
+                            v.button_styled("dl", "Delete", st_btn_sm(mut v, false), pick(DELETE_RUN, run.id.to_u64()))
+                        }
+                    }
+                }
+            }
+            // Pagination controls
+            v.row("pager", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("pg_i", "Showing items ${d.library.offset + 1}..${d.library.offset + d.library.rows.len()}", st_num(mut v, 11.0, col_muted(), ui.FACE_TABULAR_MONO))
+                v.row("pg_b", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    if d.library.offset > 0 { v.button_styled("prev", "Previous Page", st_btn_sm(mut v, false), change(PAGE_LIST, -12)) }
+                    if d.library.rows.len() == 12 { v.button_styled("next", "Next Page", st_btn_sm(mut v, false), change(PAGE_LIST, 12)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_compare_row(mut v: ui.View<Intent>, row: CompareRow, col: ui.Color) {
+    let row_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.grid(row.key, ui.Box { style: row_st, gap: 8.0, align: .Center }, [
+        ui.GridTrack.Fr { n: 1.5 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 0.9 },
+    ]) { mut v =>
+        v.text("m", row.metric, st_label(mut v, 12.0, col_ink(), ui.FACE_MEDIUM))
+        v.text("a", row.va, st_num(mut v, 12.0, col_blue(), ui.FACE_TABULAR_MONO))
+        v.text("b", row.vb, st_num(mut v, 12.0, col_ink(), ui.FACE_TABULAR_MONO))
+        v.text("da", row.d_abs, st_num(mut v, 12.0, col, ui.FACE_TABULAR_MONO))
+        v.text("dp", row.d_pct, st_num(mut v, 12.0, col, ui.FACE_TABULAR_MONO))
+    }
+}
+
+priv fn draw_compare(d: Desk, mut v: ui.View<Intent>) {
+    let pnl = st_panel(mut v)
+    let a = d.library.left
+    let b = d.library.right
+
+    v.row("cmp_hdr", ui.Box { style: pnl, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("h", "Run Comparisons", st_label(mut v, 15.0, col_ink(), ui.FACE_BOLD))
+            v.text("s", "Compare two saved runs side by side with absolute and percentage deltas plus compatibility flags.", st_label(mut v, 11.5, col_muted(), ui.FACE_REGULAR))
+        }
+        if a.id > 0 || b.id > 0 {
+            v.button_styled("clr", "Clear Comparison", st_btn_sm(mut v, false), intent(CLEAR_COMPARE))
+        }
+    }
+
+    // Selected Run A & Run B summary cards
+    v.grid("ab_cards", ui.Box { gap: 10.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+        v.col("card_a", ui.Box { style: pnl, gap: 4.0 }) { mut v =>
+            v.text("tag", "RUN A  (BASELINE)", st_label(mut v, 10.5, col_blue(), ui.FACE_BOLD))
+            if a.id > 0 {
+                v.text("gm", "${a.game}  (${if a.benchmark { "Benchmark" } else { "Session" }})", st_label(mut v, 13.5, col_ink(), ui.FACE_SEMIBOLD))
+                v.text("dt", "${run_date(a.started)}  •  ${clock_text(a.duration_us)}  •  ${a.width}×${a.height}", st_num(mut v, 11.0, col_sub(), ui.FACE_TABULAR_MONO))
+                v.text("hw", "GPU: ${shown(a.hardware.gpu)}  •  Driver ${shown(a.hardware.driver)}", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+            } else {
+                v.text("empty", "Select Run A below or from Benchmarks / Game History.", st_label(mut v, 12.0, col_muted(), ui.FACE_REGULAR))
+            }
+        }
+        v.col("card_b", ui.Box { style: pnl, gap: 4.0 }) { mut v =>
+            v.text("tag", "RUN B  (CANDIDATE)", st_label(mut v, 10.5, col_red(), ui.FACE_BOLD))
+            if b.id > 0 {
+                v.text("gm", "${b.game}  (${if b.benchmark { "Benchmark" } else { "Session" }})", st_label(mut v, 13.5, col_ink(), ui.FACE_SEMIBOLD))
+                v.text("dt", "${run_date(b.started)}  •  ${clock_text(b.duration_us)}  •  ${b.width}×${b.height}", st_num(mut v, 11.0, col_sub(), ui.FACE_TABULAR_MONO))
+                v.text("hw", "GPU: ${shown(b.hardware.gpu)}  •  Driver ${shown(b.hardware.driver)}", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+            } else {
+                v.text("empty", "Select Run B below or from Benchmarks / Game History.", st_label(mut v, 12.0, col_muted(), ui.FACE_REGULAR))
+            }
+        }
+    }
+
+    if a.id > 0 && b.id > 0 {
+        // Explicit compatibility / caveat flags
+        let flags: Vec<str> = []
+        if a.game != b.game { flags.push("Different games (${a.game} vs ${b.game})") }
+        if a.hardware.driver != b.hardware.driver { flags.push("Different GPU drivers (${shown(a.hardware.driver)} vs ${shown(b.hardware.driver)})") }
+        if a.hardware.gpu != b.hardware.gpu { flags.push("Different GPUs (${shown(a.hardware.gpu)} vs ${shown(b.hardware.gpu)})") }
+        if a.width != b.width || a.height != b.height { flags.push("Different resolutions (${a.width}×${a.height} vs ${b.width}×${b.height})") }
+        let d_lo = std.num.min(a.duration_us, b.duration_us)
+        let d_hi = std.num.max(a.duration_us, b.duration_us)
+        if d_lo == 0 || d_hi > d_lo + d_lo / 5 { flags.push("Different durations (${clock_text(a.duration_us)} vs ${clock_text(b.duration_us)})") }
+        if a.interrupted || b.interrupted { flags.push("At least one run was interrupted before completion") }
+        if a.stats.gaps > 0 || b.stats.gaps > 0 || a.stats.lost > 0 || b.stats.lost > 0 {
+            flags.push("Capture gaps or ETW loss present (A: ${a.stats.gaps} gaps, B: ${b.stats.gaps} gaps)")
+        }
+
+        if !flags.is_empty() {
+            let w_st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.all(10.0) })
+            v.col("flags", ui.Box { style: w_st, gap: 3.0 }) { mut v =>
+                v.text("fh", "Comparison Caveats & Environment Differences", st_label(mut v, 12.0, col_warn(), ui.FACE_SEMIBOLD))
+                for i in 0u64..flags.len() {
+                    v.text("f_$i", "• ${flags[i]}", st_label(mut v, 11.5, col_ink(), ui.FACE_REGULAR))
+                }
+            }
+        }
+
+        // Side-by-side metrics table (absolute + percentage delta)
+        let sa = a.stats
+        let sb = b.stats
+        v.col("table", ui.Box { style: pnl, gap: 6.0 }) { mut v =>
+            v.grid("th", ui.Box { gap: 8.0, pad: ui.Insets.xy(10.0, 2.0) }, [
+                ui.GridTrack.Fr { n: 1.5 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 0.9 },
+            ]) { mut v =>
+                v.text("m", "METRIC", st_label(mut v, 10.5, col_muted(), ui.FACE_SEMIBOLD))
+                v.text("a", "RUN A", st_label(mut v, 10.5, col_blue(), ui.FACE_SEMIBOLD))
+                v.text("b", "RUN B", st_label(mut v, 10.5, col_red(), ui.FACE_SEMIBOLD))
+                v.text("da", "DELTA (ABS)", st_label(mut v, 10.5, col_muted(), ui.FACE_SEMIBOLD))
+                v.text("dp", "DELTA (%)", st_label(mut v, 10.5, col_muted(), ui.FACE_SEMIBOLD))
+            }
+            draw_compare_row(mut v, CompareRow { key: "r_avg", metric: "Average FPS", va: fps_text(sa.avg), vb: fps_text(sb.avg), d_abs: delta_abs(sa.avg, sb.avg, " FPS", 1), d_pct: delta_pct(sa.avg, sb.avg) }, delta_color(sa.avg, sb.avg, true))
+            draw_compare_row(mut v, CompareRow { key: "r_l1", metric: "1% Low FPS", va: low_text(sa.low1), vb: low_text(sb.low1), d_abs: delta_abs(sa.low1, sb.low1, " FPS", 1), d_pct: delta_pct(sa.low1, sb.low1) }, delta_color(sa.low1, sb.low1, true))
+            draw_compare_row(mut v, CompareRow { key: "r_l01", metric: "0.1% Low FPS", va: low_text(sa.low01), vb: low_text(sb.low01), d_abs: delta_abs(sa.low01, sb.low01, " FPS", 1), d_pct: delta_pct(sa.low01, sb.low01) }, delta_color(sa.low01, sb.low01, true))
+            draw_compare_row(mut v, CompareRow { key: "r_med", metric: "Median Frame Time", va: interval_text(sa.median), vb: interval_text(sb.median), d_abs: delta_abs(sa.median, sb.median, " ms", 2), d_pct: delta_pct(sa.median, sb.median) }, delta_color(sa.median, sb.median, false))
+            draw_compare_row(mut v, CompareRow { key: "r_p95", metric: "p95 Frame Time", va: interval_text(sa.p95), vb: interval_text(sb.p95), d_abs: delta_abs(sa.p95, sb.p95, " ms", 2), d_pct: delta_pct(sa.p95, sb.p95) }, delta_color(sa.p95, sb.p95, false))
+            draw_compare_row(mut v, CompareRow { key: "r_p99", metric: "p99 Frame Time", va: interval_text(sa.p99), vb: interval_text(sb.p99), d_abs: delta_abs(sa.p99, sb.p99, " ms", 2), d_pct: delta_pct(sa.p99, sb.p99) }, delta_color(sa.p99, sb.p99, false))
+            draw_compare_row(mut v, CompareRow { key: "r_p999", metric: "p99.9 Frame Time", va: interval_text(sa.p999), vb: interval_text(sb.p999), d_abs: delta_abs(sa.p999, sb.p999, " ms", 2), d_pct: delta_pct(sa.p999, sb.p999) }, delta_color(sa.p999, sb.p999, false))
+            draw_compare_row(mut v, CompareRow { key: "r_wst", metric: "Worst Frame", va: interval_text(sa.worst), vb: interval_text(sb.worst), d_abs: delta_abs(sa.worst, sb.worst, " ms", 2), d_pct: delta_pct(sa.worst, sb.worst) }, delta_color(sa.worst, sb.worst, false))
+            draw_compare_row(mut v, CompareRow { key: "r_jit", metric: "Frame Jitter (σ)", va: interval_text(sa.jitter), vb: interval_text(sb.jitter), d_abs: delta_abs(sa.jitter, sb.jitter, " ms", 2), d_pct: delta_pct(sa.jitter, sb.jitter) }, delta_color(sa.jitter, sb.jitter, false))
+            let ds = sb.stutters.to_i64() - sa.stutters.to_i64()
+            let ds_txt = "${if ds > 0 { "+" } else { "" }}$ds"
+            let ds_pct = if sa.stutters > 0 { delta_pct(sa.stutters.to_f64(), sb.stutters.to_f64()) } else { "—" }
+            let ds_col = if ds == 0 { col_sub() } else if ds < 0 { col_ok() } else { col_red() }
+            draw_compare_row(mut v, CompareRow { key: "r_stu", metric: "Stutter Events (v1)", va: "${sa.stutters}", vb: "${sb.stutters}", d_abs: ds_txt, d_pct: ds_pct }, ds_col)
+            let dg = sb.gaps.to_i64() - sa.gaps.to_i64()
+            draw_compare_row(mut v, CompareRow { key: "r_gap", metric: "Capture Gaps", va: "${sa.gaps}", vb: "${sb.gaps}", d_abs: "${if dg > 0 { "+" } else { "" }}$dg", d_pct: "—" }, if dg > 0 { col_warn() } else { col_sub() })
+        }
+
+        // Visual frame-time percentile bars + honest hypothesis note
+        let plot_w = std.num.max(360.0, v.vp().w - 340.0)
+        v.col("bars_card", ui.Box { style: pnl, gap: 8.0 }) { mut v =>
+            v.text("bh", "Frame-Time Tail Comparison (Lower Is Faster)", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+            v.row("bw", ui.Box { style: st_well(mut v), gap: 12.0, align: .Center }) { mut v =>
+                v.col("lbls", ui.Box { w: .Fixed { pt: 64.0 }, gap: 11.0 }) { mut v =>
+                    v.text("l0", "Median", st_label(mut v, 11.0, col_sub(), ui.FACE_MEDIUM))
+                    v.text("l1", "p95", st_label(mut v, 11.0, col_sub(), ui.FACE_MEDIUM))
+                    v.text("l2", "p99", st_label(mut v, 11.0, col_sub(), ui.FACE_MEDIUM))
+                    v.text("l3", "p99.9", st_label(mut v, 11.0, col_sub(), ui.FACE_MEDIUM))
+                    v.text("l4", "Worst", st_label(mut v, 11.0, col_sub(), ui.FACE_MEDIUM))
+                }
+                v.canvas("cmp_bars", ui.Size { w: plot_w, h: 120.0 }) { mut c, _ =>
+                    paint_compare_bars(sa, sb, mut c)
+                }
+            }
+            v.text("hyp", "Interpretation note: Differences in frame pacing, lows, or stutter counts are observed hypotheses only — scene variation, background OS work, shader compilation, or driver changes can explain shifts without proving a single hardware bottleneck.", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+        }
+    }
+
+    // Quick selector from recent saved runs
+    if !d.library.recent.is_empty() {
+        v.col("pick_runs", ui.Box { style: pnl, gap: 6.0 }) { mut v =>
+            v.text("ph", "Choose Saved Runs to Compare", st_label(mut v, 13.0, col_ink(), ui.FACE_SEMIBOLD))
+            let lim = std.num.min(8u64, d.library.recent.len())
+            for i in 0u64..lim {
+                let run = d.library.recent[i]
+                let row_st = v.style(ui.Style { bg: .Some(col_well()), border_w: 1.0, border: .Some(col_border()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0) })
+                v.row_ix(i, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("info", "${run.game}  •  ${run_date(run.started)}  •  AVG ${fps_text(run.stats.avg)} FPS  •  1% ${low_text(run.stats.low1)}", st_num(mut v, 11.5, col_sub(), ui.FACE_TABULAR_MONO))
+                    v.row("bs", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                        v.button_styled("sa", "Set A", st_btn_sm(mut v, a.id == run.id), pick(COMPARE_A, run.id.to_u64()))
+                        v.button_styled("sb", "Set B", st_btn_sm(mut v, b.id == run.id), pick(COMPARE_B, run.id.to_u64()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ui.App<Intent> for Desk {
+    fn draw(d: Desk, mut v: ui.View<Intent>) {
+        let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
+        v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+            // Keyboard screen shortcuts Ctrl+1..Ctrl+8 and Escape to close chooser/report
+            for i in 0u32..8 {
+                v.key(ui.KeyIn.Char { ch: 49u32 + i }, ui.Mods { cmd: true }, pick(NAV, i.to_u64()))
+            }
+            if d.choosing { v.key(ui.KeyIn.Escape, ui.Mods {}, intent(CLOSE_CHOOSER)) }
+            else if d.library.report.id > 0 { v.key(ui.KeyIn.Escape, ui.Mods {}, intent(RETURN_LIST)) }
+
+            draw_rail(d, mut v)
+
+            v.scroll("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+                draw_banners(d, mut v)
+                if d.choosing {
+                    draw_chooser(d, mut v)
+                } else {
+                    match d.page {
+                        OVERVIEW => draw_overview(d, mut v),
+                        LIVE => draw_live(d, mut v),
+                        BENCHES => draw_runs_list(d, true, mut v),
+                        HISTORY => draw_runs_list(d, false, mut v),
+                        COMPARE => draw_compare(d, mut v),
+                        EDITOR => draw_editor(d, mut v),
+                        HARDWARE => draw_hardware(d, mut v),
+                        _ => draw_options(d, mut v),
+                    }
+                }
+            }
+        }
+    }
+
+    fn on(mut d: Desk, msg: Intent, mut cmds: ui.Cmds<Intent>) {
+        if msg.action == CLOSE_DASH {
+            cmds.quit()
+            return
+        }
+        d.commands.push(msg)
+    }
+}

@@ -1,0 +1,30 @@
+namespace redline
+
+test "a saturated disk channel never blocks ingestion or reports a complete benchmark" {
+    let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+    let j = Journal {}
+    journal_begin(mut j, disk, Run { benchmark: true, game: "Game.exe" })
+    for i in 1u64..9001 { journal_frame(mut j, disk, Frame { at_us: i, dt_us: 1 }, i) }
+    assert !j.writing && j.failed
+    let writes = std.sync.Channel.into_vec(move disk)
+    assert writes.len() == DISK_CAP - 3 && writes[writes.len() - 1].op == WRITE_CANCEL
+    assert writes[1].block.frames[127].at_us == 128
+}
+
+test "writer rejects a read-only database and keeps reporting failure distinct from an empty run" {
+    provide { Sql } {
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let rows = Ledger {}
+        let start = Parcel { op: WRITE_OPEN, benchmark: true, run: Run { benchmark: true } }
+        assert ledger_write(db, mut rows, mut start).kind == 0
+        assert sql_exec(db, c"PRAGMA query_only=ON")
+        let data = Parcel { op: WRITE_DATA, benchmark: true }
+        data.block.frames[0] = Frame { dt_us: 10, at_us: 15 }
+        data.block.count = 1
+        assert ledger_write(db, mut rows, mut data).kind == NOT_SAVED
+        let finish = Parcel { op: WRITE_FINISH, benchmark: true }
+        assert ledger_write(db, mut rows, mut finish).kind != BENCH_SAVED
+        assert report_list(db, "", 0, 0, 10).is_empty()
+    }
+}

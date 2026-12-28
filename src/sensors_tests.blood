@@ -1,0 +1,36 @@
+namespace redline
+
+test "sensor CPU weights elapsed time and excludes counter resets" {
+    let s = Sensors {}
+    let now = [SensorTime {}; 128]
+    now[0] = SensorTime { kernel: 8, idle: 6, user: 6 }
+    now[1] = SensorTime { kernel: 20, idle: 1 }
+    let first = Sensor {}
+    sensor_cpu_delta(mut s, mut first, now, 2)
+    assert first.cpu == -1.0 && first.cores[0] == -1
+
+    now[0] = SensorTime { kernel: 12, idle: 8, user: 10 }
+    now[1] = SensorTime { kernel: 22, idle: 3 }
+    let next = Sensor {}
+    sensor_cpu_delta(mut s, mut next, now, 2)
+    assert next.cpu == 60.0
+    assert next.cores[0] == 75 && next.cores[1] == 0 && next.cores[2] == -1
+
+    now[0] = SensorTime {}
+    let reset = Sensor {}
+    sensor_cpu_delta(mut s, mut reset, now, 2)
+    assert reset.cpu == -1.0 && reset.cores[0] == -1 && reset.cores[1] == -1
+}
+
+test "sensor unavailable GPU and absent process remain unknown" {
+    provide { std.Unsafe } {
+        provide { SensorHost } {
+            let s = Sensors {}
+            let x = sensors_sample(mut s, 0, 9876)
+            assert x.at_us == 9876 && x.working_set == -1
+            assert x.gpu == -1.0 && x.gpu_c == -1.0 && x.gpu_w == -1.0
+            assert x.vram == -1 && x.shared == -1 && x.vram_total == -1
+            sensors_close(move s)
+        }
+    }
+}

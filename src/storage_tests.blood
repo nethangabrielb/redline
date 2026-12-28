@@ -1,0 +1,157 @@
+namespace redline
+
+test "profiles survive Unicode paths, quotes, updates and history clearing" {
+    provide { Sql, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("redline_profiles")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "档案's.sqlite")?
+        let key = "game/英雄's profile; DROP TABLE runs;--"
+        let value = "Alt+F · верхний левый угол '100%'"
+        let db = db_open(path)
+        assert db.ok
+        assert db_get(db, key) == ""
+        assert db_put(db, key, "")
+        assert db_put(db, key, value)
+        assert db_put(db, "global", "Ctrl+P")
+        db_close(move db)
+        let again = db_open(path)
+        defer db_close(move again)
+        assert again.ok
+        assert db_clear(again)
+        assert db_get(again, key) == value
+        assert db_get(again, "global") == "Ctrl+P"
+    }
+}
+
+test "indexed pages keep 64-bit timing, identity, missing readings and per-core detail" {
+    provide { Sql } {
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let id = db_start(db, Run {})
+        let frames = [Frame {}; 260]
+        for i in 0..260u64 {
+            frames[i] = Frame { at_us: 9007199254740993 + i * 7777, dt_us: 7777, chain: std.u64.MAX, pid: 4567, flags: 0x80000000 }
+        }
+        frames[129].dt_us = 9876543210
+        let x = Sensor { at_us: 101, gpu: 77.25, vram: 17179869184, core_count: 128 }
+        x.cores[127] = 312
+        assert db_append(db, id, frames[..3], [Sensor { at_us: 99 }])
+        assert db_append(db, id, frames[3..], [x, Sensor { at_us: 103 }])
+        assert db_frame_count(db, id) == 260
+        let page = db_frames(db, id, 128, 5)
+        assert page.len() == 5
+        assert page[1].dt_us == 9876543210
+        assert page[3].at_us == frames[131].at_us
+        assert page[3].pid == 4567 && page[3].chain == std.u64.MAX
+        assert page[3].flags == 0x80000000
+        assert db_frames(db, id, 259, std.u64.MAX)[0].at_us == frames[259].at_us
+        assert db_frames(db, id, 260, 1).len() == 0
+        assert db_frames(db, id, 0, 0).len() == 0
+        let rows = db_sensors(db, id, 99, 101)
+        assert rows.len() == 2
+        assert rows[0].gpu == -1.0 && rows[0].cores[0] == -1
+        assert rows[1].gpu == 77.25 && rows[1].gpu_w == -1.0
+        assert rows[1].vram == 17179869184 && rows[1].cores[127] == 312
+        assert db_sensors(db, id, 102, std.u64.MAX).len() == 1
+        assert db_sensors(db, id, 100, 100).len() == 0
+    }
+}
+
+test "only explicit startup recovery seals unfinished runs at committed measurements" {
+    provide { Sql, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("redline_recovery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "capture.db")?
+        let writer = db_open(path)
+        let session = db_start(writer, Run { game: "One", started: 10, origin_us: 77812345 })
+        let bench = db_start(writer, Run { game: "One", started: 11, benchmark: true, parent: session })
+        let reader = db_open(path)
+        assert reader.ok
+        let samples = [Frame { at_us: 10000, dt_us: 10000 }, Frame { at_us: 20000, flags: GAP | LOST }]
+        assert db_append(writer, session, samples, [])
+        assert db_frame_count(reader, session) == 2
+        assert !db_list(reader, "", 0, 0, 1)[0].interrupted
+        assert db_append(writer, bench, samples, [])
+        assert db_append(writer, bench, [Frame { at_us: 90000, dt_us: 70000, flags: STUTTER }], [])
+        db_close(move reader)
+        // Model process exit after commit but before either finish call.
+        db_close(move writer)
+        let db = db_open(path)
+        defer db_close(move db)
+        assert db_recover(db) && db_recover(db)
+        let rows = db_list(db, "One", 0, 0, 10)
+        assert rows.len() == 2 && rows[0].interrupted && rows[1].interrupted
+        assert rows[1].origin_us == 77812345
+        assert rows[0].duration_us == 90000 && rows[0].stats.elapsed_us == 80000
+        assert rows[0].stats.avg == 25.0 && rows[0].stats.count == 2
+        assert rows[0].stats.gaps == 1 && rows[0].stats.lost == 1 && rows[0].stats.stutters == 1
+        assert rows[0].stats.low1 == 0.0 && rows[0].parent == session
+        assert db_frames(db, bench, 1, 2)[0].flags == (GAP | LOST)
+        assert !db_append(db, bench, samples, [])
+        assert db_frame_count(db, bench) == 3
+    }
+}
+
+test "finishing, filtering and retention preserve independent benchmarks" {
+    provide { Sql } {
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let session = db_start(db, Run { game: "King's 雪", started: 100 })
+        let other = db_start(db, Run { game: "Other", started: 101 })
+        let run = Run { parent: session, benchmark: true, game: "King's 雪", started: 101 }
+        run.id = db_start(db, run)
+        let samples = [Frame { at_us: 9999, dt_us: 9999 }]
+        assert db_append(db, session, samples, [Sensor {}])
+        assert db_append(db, run.id, samples, [Sensor {}])
+        run.width = 2560
+        run.height = 1440
+        run.duration_us = 10000
+        run.hardware = Hardware { cpu: "Ryzen", gpu: "A'B", driver: "123.45", vendor: "ACME" }
+        run.stats = Summary { count: 1, elapsed_us: 9999, median: 9.999, worst: 9.999, avg: 1000000.0 / 9999.0 }
+        assert db_finish(db, run)
+        assert db_recover(db)
+        assert db_list(db, "", 0, 1, 1)[0].id == other
+        assert db_list(db, run.game, 1, 0, 3)[0].id == session
+        assert db_list(db, "", 2, 0, 3).len() == 1
+        assert db_delete(db, session)
+        assert db_sensors(db, session, 0, 1).len() == 0
+        assert db_frame_count(db, session) == 0
+        assert db_prune(db, 101)
+        let rows = db_list(db, run.game, 2, 0, 2)
+        assert rows.len() == 1 && !rows[0].interrupted
+        assert rows[0].width == 2560 && rows[0].height == 1440
+        assert rows[0].hardware.driver == "123.45" && rows[0].hardware.gpu == "A'B"
+        assert rows[0].stats.median == 9.999 && rows[0].stats.avg == run.stats.avg
+        assert db_frames(db, run.id, 0, 1)[0].dt_us == 9999
+        assert db_sensors(db, run.id, 0, 1).len() == 1
+        assert db_prune(db, 102)
+        assert db_list(db, "", 0, 0, 10).len() == 0
+        assert db_start(db, Run {}) > run.id
+        assert db_clear(db)
+        assert db_list(db, "", 0, 0, 10).len() == 0
+    }
+}
+
+test "open failure and aborted writes never produce partial recordings" {
+    provide { Sql, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("redline_failure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad = db_open(dir.path())
+        assert !bad.ok && db_error(bad) != ""
+        assert db_start(bad, Run {}) == 0
+        assert !db_put(bad, "key", "value")
+        db_close(move bad)
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let id = db_start(db, Run {})
+        assert sql_exec(db, c"CREATE TRIGGER refuse BEFORE INSERT ON sensors BEGIN SELECT RAISE(ABORT,'write refused'); END")
+        assert !db_append(db, id, [Frame { at_us: 9000, dt_us: 9000 }], [Sensor {}])
+        assert db_frame_count(db, id) == 0
+        assert db_append(db, id, [Frame { at_us: 11000, dt_us: 11000 }], [])
+        assert db_frames(db, id, 0, 2)[0].dt_us == 11000
+        assert sql_exec(db, c"PRAGMA query_only=ON")
+        assert !db_put(db, "profile", "unsaved")
+        assert db_error(db) != ""
+        assert !db_clear(db)
+    }
+}

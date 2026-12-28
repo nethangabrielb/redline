@@ -1,0 +1,11 @@
+/build/
+/dist/
+/.blood/
+*.pdb
+*.ilk
+*.etl
+*.sqlite*
+*.log
+debug.log
+Thumbs.db
+.DS_Store

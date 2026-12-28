@@ -1,0 +1,179 @@
+namespace redline
+
+// A shortcut packs MOD_ALT/CONTROL/SHIFT/WIN in the high byte and VK in the low.
+@derive(Copy)
+pub struct Preferences {
+    history: bool = true
+    retention: u32 = 30
+    startup: bool = false
+    keys: [u32; 10] = [326u32, 305, 306, 307, 308, 309, 322, 336, 294, 296]
+}
+
+pub fn action_label(action: u32) -> str {
+    match action {
+        1 => "Toggle overlay", 2 => "Minimal", 3 => "Compact", 4 => "Performance",
+        5 => "Hardware", 6 => "Benchmark", 7 => "Start / stop benchmark",
+        8 => "Cycle position", 9 => "Increase scale", 10 => "Decrease scale", _ => ""
+    }
+}
+
+pub fn key_label(code: u32) -> str {
+    let name = ""
+    if code & 512 != 0 { name.push("Ctrl+") }
+    if code & 256 != 0 { name.push("Alt+") }
+    if code & 1024 != 0 { name.push("Shift+") }
+    if code & 2048 != 0 { name.push("Win+") }
+    let vk = code & 255
+    if vk >= 112 && vk <= 135 { name.push("F"); name.push_u64((vk - 111).to_u64()) }
+    else if vk == 38 { name.push("Up") }
+    else if vk == 40 { name.push("Down") }
+    else if vk == 37 { name.push("Left") }
+    else if vk == 39 { name.push("Right") }
+    else if vk == 32 { name.push("Space") }
+    else if vk < 128 { name.push_byte(vk.to_u8()) }
+    name
+}
+
+pub fn key_valid(code: u32) -> bool {
+    let k = code & 255
+    code < 4096 && ((k >= 112 && k <= 135) || (code >= 256 &&
+        ((k >= 48 && k <= 57) || (k >= 65 && k <= 90) || k == 32 || (k >= 37 && k <= 40))))
+}
+
+pub fn key_conflict(p: Preferences, index: u64, code: u32) -> u32 {
+    for i in 0u64..10 { if i != index && p.keys[i] == code { return i.to_u32() + 1 } }
+    0u32
+}
+
+pub fn position_label(pos: u32) -> str {
+    match pos {
+        0 => "Upper left", 1 => "Upper right", 2 => "Lower right", 3 => "Lower left", _ => "Custom"
+    }
+}
+
+pub fn metric_name(id: u32) -> str {
+    match id {
+        1 => "Present FPS", 2 => "Frame time", 3 => "GPU temperature", 4 => "Frame-time graph",
+        5 => "GPU load", 6 => "CPU load", 7 => "RAM", 8 => "GPU name", 9 => "GPU clock",
+        10 => "GPU power", 11 => "VRAM", 12 => "CPU name", 13 => "CPU clock",
+        14 => "CPU temperature", 15 => "CPU power", 16 => "Recording time", 17 => "Average FPS",
+        18 => "1% low", 19 => "0.1% low", 20 => "Memory clock", 21 => "Game memory",
+        22 => "Shared GPU memory", _ => ""
+    }
+}
+
+priv fn layout(ids: [u32], horizontal: bool) -> Layout {
+    let value = Layout { count: ids.len, horizontal }
+    for i in 0u64..ids.len { value.order[i] = ids[i] }
+    value
+}
+
+pub fn default_profile() -> Profile {
+    Profile { layouts: [
+        layout([1u32], false),
+        layout([1u32, 2, 3], true),
+        layout([1u32, 5, 3, 6, 14, 7, 4], false),
+        layout([8u32, 5, 3, 9, 20, 10, 11, 12, 6, 14, 13, 15, 7, 1, 2], false),
+        layout([16u32, 17, 18, 19, 4], false),
+    ] }
+}
+
+pub fn layout_find(row: Layout, id: u32) -> u64 {
+    for i in 0u64..row.count { if row.order[i] == id { return i } }
+    row.count
+}
+
+pub fn layout_toggle(mut row: Layout, id: u32) {
+    let i = layout_find(row, id)
+    if i == row.count {
+        if id > 0 && id <= 22 && row.count < 22 { row.order[i] = id; row.count = row.count + 1 }
+    } else if row.count > 1 {
+        row.count = row.count - 1
+        for j in i..row.count { row.order[j] = row.order[j + 1] }
+        row.order[row.count] = 0
+    }
+}
+
+pub fn layout_shift(mut row: Layout, at: u64, up: bool) {
+    if at >= row.count || (up && at == 0) || (!up && at + 1 == row.count) { return }
+    let other = if up { at - 1 } else { at + 1 }
+    let old = row.order[other]
+    row.order[other] = row.order[at]
+    row.order[at] = old
+}
+
+pub fn profile_shortcut(mut p: Profile, action: u32) {
+    if action >= 2 && action <= 6 { p.preset = action - 1 }
+    if action == 8 { p.position = (p.position + 1) % 4 }
+    if action == 9 && p.scale < 250 { p.scale = std.num.min(p.scale + 10, 250u32) }
+    if action == 10 && p.scale > 50 { p.scale = std.num.max(p.scale - 10, 50u32) }
+}
+
+// The wire format is versioned and contains only bounded decimal integers.
+// Reject the entire value on corruption; never keep a half-applied hotkey map.
+pub fn as_number(raw: str, fallback: u32) -> u32 {
+    try { std.num.parse_u32(raw)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+priv fn cfg_value(parts: Vec<str>, i: u64) -> u32 {
+    if i < parts.len() { as_number(parts[i], 0xffffffffu32) } else { 0xffffffffu32 }
+}
+
+pub fn prefs_save(p: Preferences) -> str {
+    let h = if p.history { 1u32 } else { 0u32 }
+    let a = if p.startup { 1u32 } else { 0u32 }
+    let text = "1,$h,${p.retention},$a"
+    for k in p.keys { text.push(","); text.push_u64(k.to_u64()) }
+    text
+}
+
+pub fn prefs_load(text: str) -> Preferences {
+    if text.len > 192 { return Preferences {} }
+    let v = std.text.split(text, ",")
+    if v.len() != 14 || v[0] != "1" || cfg_value(v, 1) > 1 || cfg_value(v, 2) > 3650 || cfg_value(v, 3) > 1 { return Preferences {} }
+    let p = Preferences { history: v[1] == "1", retention: cfg_value(v, 2), startup: v[3] == "1", keys: [0u32; 10] }
+    for i in 0u64..10 {
+        let code = cfg_value(v, i + 4)
+        if !key_valid(code) || key_conflict(p, i, code) != 0 { return Preferences {} }
+        p.keys[i] = code
+    }
+    p
+}
+
+pub fn profile_save(p: Profile) -> str {
+    let text = "1,${p.preset},${p.position},${p.x},${p.y},${p.scale},${p.font},${p.text},${p.back},${p.opacity}"
+    for row in p.layouts {
+        text.push(if row.horizontal { ",1," } else { ",0," })
+        text.push_u64(row.count)
+        for j in 0u64..row.count { text.push(","); text.push_u64(row.order[j].to_u64()) }
+    }
+    text
+}
+
+pub fn profile_load(text: str, inherited: Profile) -> Profile {
+    if text.len == 0 || text.len > 768 { return inherited }
+    let v = std.text.split(text, ",")
+    if v.len() < 25 || v[0] != "1" { return inherited }
+    let p = Profile {
+        preset: cfg_value(v, 1), position: cfg_value(v, 2), x: cfg_value(v, 3), y: cfg_value(v, 4),
+        scale: cfg_value(v, 5), font: cfg_value(v, 6), text: cfg_value(v, 7), back: cfg_value(v, 8), opacity: cfg_value(v, 9),
+    }
+    if p.preset < 1 || p.preset > 5 || p.position > 4 || p.x > 100 || p.y > 100 || p.scale < 50 || p.scale > 250 ||
+        p.font < 10 || p.font > 40 || p.text > 0xffffff || p.back > 0xffffff || p.opacity > 100 { return inherited }
+    let i = 10u64
+    for n in 0u64..5 {
+        if cfg_value(v, i) > 1 { return inherited }
+        let row = Layout { horizontal: v[i] == "1" }
+        let count = cfg_value(v, i + 1)
+        if count < 1 || count > 22 { return inherited }
+        i = i + 2
+        for _ in 0u32..count {
+            let id = cfg_value(v, i)
+            if id == 0 || id > 22 || layout_find(row, id) < row.count { return inherited }
+            layout_toggle(mut row, id)
+            i = i + 1
+        }
+        p.layouts[n] = row
+    }
+    if i == v.len() { p } else { inherited }
+}

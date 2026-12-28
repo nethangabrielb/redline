@@ -1,0 +1,79 @@
+namespace redline
+
+pub fn fixed(n: f64, digits: u64) -> str { std.text.fmt_f64_fixed(n, digits) }
+pub fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+pub fn clock_text(us: u64) -> str {
+    let t = us / 1000000
+    let hours = two_digits(t / 3600)
+    let mins = two_digits((t / 60) % 60)
+    let secs = two_digits(t % 60)
+    "$hours:$mins:$secs"
+}
+
+pub fn value_text(n: f64, unit: str, digits: u64) -> str {
+    if n < 0.0 { return "Unavailable" }
+    let s = fixed(n, digits)
+    "$s$unit"
+}
+
+pub fn interval_text(n: f64) -> str {
+    if n > 0.0 { value_text(n, " ms", 2) } else { "—" }
+}
+
+pub fn fps_text(n: f64) -> str { if n > 0.0 { fixed(n, 1) } else { "—" } }
+pub fn low_text(n: f64) -> str { if n > 0.0 { fixed(n, 1) } else { "Collecting" } }
+
+pub fn memory_text(used: i64, total: i64) -> str {
+    if used < 0 { return "Unavailable" }
+    let first = fixed(used.to_f64() / 1073741824.0, 1)
+    if total <= 0 { return "$first GiB" }
+    let last = fixed(total.to_f64() / 1073741824.0, 1)
+    "$first / $last GiB"
+}
+
+priv fn overlay_metric(m: u32, r: Readings) -> str {
+    let s = r.sensor
+    let t = if r.recording { r.bench } else { r.stats }
+    let approx = if r.approximate { "~" } else { "" }
+    match m {
+        1 => if r.fps > 0.0 { value_text(r.fps, " FPS", 0) } else { "— FPS" },
+        2 => interval_text(r.ms),
+        3 if s.gpu_c >= 0.0 => "GPU  ${fixed(s.gpu_c, 0)}°C",
+        5 if s.gpu >= 0.0 => "GPU  ${fixed(s.gpu, 0)}%",
+        6 if s.cpu >= 0.0 => "CPU  ${fixed(s.cpu, 0)}%",
+        7 if s.ram >= 0 => "RAM  ${memory_text(s.ram, s.ram_total)}",
+        8 => r.hardware.gpu.clone(),
+        9 if s.gpu_mhz >= 0.0 => "Core  ${fixed(s.gpu_mhz, 0)} MHz",
+        10 if s.gpu_w >= 0.0 => "GPU  ${fixed(s.gpu_w, 0)} W",
+        11 if s.vram >= 0 => "VRAM  ${memory_text(s.vram, s.vram_total)}",
+        12 => r.hardware.cpu.clone(),
+        13 if s.cpu_mhz >= 0.0 => "CPU  ${fixed(s.cpu_mhz / 1000.0, 2)} GHz",
+        14 if s.cpu_c >= 0.0 => "CPU  ${fixed(s.cpu_c, 0)}°C",
+        15 if s.cpu_w >= 0.0 => "CPU  ${fixed(s.cpu_w, 0)} W",
+        16 => if r.recording { "REC   ${clock_text(r.elapsed)}" } else { "Session   ${clock_text(r.duration)}" },
+        17 => "AVG     ${fps_text(t.avg)}",
+        18 => "1% LOW   $approx${low_text(t.low1)}",
+        19 => "0.1% LOW   $approx${low_text(t.low01)}",
+        20 if s.gpu_mem_mhz >= 0.0 => "Memory  ${fixed(s.gpu_mem_mhz, 0)} MHz",
+        21 if s.working_set >= 0 => "Game  ${memory_text(s.working_set, -1)}",
+        22 if s.shared >= 0 => "Shared  ${memory_text(s.shared, -1)}",
+        _ => "",
+    }
+}
+
+pub fn overlay_content(style: Profile, r: Readings) -> OverlayContent {
+    let row = style.layouts[style.preset.to_u64() - 1]
+    let c = OverlayContent {}
+    for i in 0u64..row.count {
+        let id = row.order[i]
+        if id == 4 { c.graph = true; continue }
+        let text = overlay_metric(id, r)
+        if text.len == 0 { continue }
+        if row.horizontal && !c.lines.is_empty() {
+            c.lines[0].push("   |   ")
+            c.lines[0].push(text)
+        } else { c.lines.push(move text) }
+    }
+    if c.lines.is_empty() && !c.graph { c.lines.push("Unavailable") }
+    c
+}

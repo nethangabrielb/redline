@@ -1,0 +1,375 @@
+namespace redline
+
+priv fn test_sample_run(id: i64, game: str, benchmark: bool, avg: f64, p99: f64, stutters: u64, driver: str, width: u32, height: u32) -> Run {
+    Run {
+        id,
+        benchmark,
+        game: game.clone(),
+        started: 1767000000 + id * 60,
+        origin_us: 1000000,
+        duration_us: 60000000,
+        width,
+        height,
+        hardware: Hardware { cpu: "Test CPU", gpu: "Test GPU", driver: driver.clone(), vendor: "NVIDIA" },
+        stats: Summary {
+            count: 3600,
+            elapsed_us: 60000000,
+            gaps: 0,
+            lost: 0,
+            stutters,
+            avg,
+            low1: avg * 0.82,
+            low01: avg * 0.68,
+            median: 1000.0 / avg,
+            p95: p99 * 0.88,
+            p99,
+            p999: p99 * 1.25,
+            worst: p99 * 1.8,
+            jitter: 1.4,
+        },
+    }
+}
+
+priv fn step_screen(d: Desk, mut w: ui.Scene<Intent>, mut sh: ui.FakeShell) -> u64 {
+    w.invalidate()
+    let _ = w.step(d, mut sh, ui.OutlineText {})
+    w.node_count()
+}
+
+test "all eight dashboard screens, report detail, and game chooser lay out cleanly" {
+    let d = Desk {
+        game: Game { hwnd: 1, pid: 4242, born: 999, name: "TestGame.exe", width: 2560, height: 1440 },
+        focused: true,
+        visible: true,
+        started: true,
+        db_path: "C:\\Users\\Test\\AppData\\Local\\Redline\\redline.sqlite",
+        global: default_profile(),
+        style: default_profile(),
+        preview: default_profile(),
+        readings: Readings {
+            fps: 142.6,
+            ms: 7.01,
+            duration: 125000000,
+            stats: Summary { count: 1500, elapsed_us: 10500000, avg: 142.8, low1: 112.4, low01: 94.1, median: 6.95, p95: 8.1, p99: 9.8, p999: 14.2, worst: 28.4, jitter: 1.1, stutters: 2, gaps: 1, lost: 0 },
+            sensor: Sensor { at_us: 2000000, cpu: 46.2, cpu_mhz: 4550.0, gpu: 88.0, gpu_c: 67.0, gpu_mhz: 2490.0, gpu_w: 142.5, vram: 5368709120, vram_total: 8589934592, ram: 12884901888, ram_total: 34359738368, core_count: 12 },
+            hardware: Hardware { cpu: "Test CPU 12-Core", gpu: "Test GPU", driver: "566.36", vendor: "NVIDIA" },
+            frames: [
+                Frame { at_us: 10000, dt_us: 7000, pid: 4242, chain: 0x100 },
+                Frame { at_us: 17000, dt_us: 7000, pid: 4242, chain: 0x100 },
+                Frame { at_us: 52000, dt_us: 35000, flags: STUTTER | SPIKE, pid: 4242, chain: 0x100 },
+                Frame { at_us: 60000, dt_us: 0, flags: GAP, pid: 4242, chain: 0x100 },
+                Frame { at_us: 67000, dt_us: 7000, pid: 4242, chain: 0x100 },
+            ],
+            sensors: [Sensor { at_us: 1050000, cpu: 48.0, gpu: 91.0, gpu_c: 68.0 }],
+        },
+        origin: 1000000,
+    }
+    d.library.recent.push(test_sample_run(1, "TestGame.exe", true, 140.0, 9.5, 3, "566.14", 2560, 1440))
+    d.library.recent.push(test_sample_run(2, "TestGame.exe", true, 152.0, 8.2, 1, "566.36", 2560, 1440))
+    d.library.rows.push(test_sample_run(1, "TestGame.exe", true, 140.0, 9.5, 3, "566.14", 2560, 1440))
+    d.library.games.push("TestGame.exe")
+    d.library.left = test_sample_run(1, "TestGame.exe", true, 140.0, 9.5, 3, "566.14", 2560, 1440)
+    d.library.right = test_sample_run(2, "TestGame.exe", true, 152.0, 8.2, 1, "566.36", 2560, 1440)
+    d.choices.push(Game { hwnd: 1, pid: 4242, born: 999, name: "TestGame.exe", width: 2560, height: 1440 })
+
+    let w = ui.Scene.open<Intent>(512, 1160.0, 740.0)
+    let sh = ui.FakeShell {}
+    for p in 0u32..8 {
+        d.page = p
+        let nodes = step_screen(d, mut w, mut sh)
+        assert nodes > 20
+    }
+
+    // Report detail view with pinned spike inspection
+    d.page = BENCHES
+    d.library.report = test_sample_run(1, "TestGame.exe", true, 140.0, 9.5, 3, "566.14", 2560, 1440)
+    d.library.trace.frames = d.readings.frames.clone()
+    d.library.trace.sensors = [Sensor { at_us: 50000, cpu: 55.0, gpu: 95.0, gpu_c: 70.0 }]
+    d.library.trace.total = 5
+    d.library.trace.selected = 2
+    d.library.trace.pinned = true
+    assert step_screen(d, mut w, mut sh) > 40
+
+    // Target Game Picker view
+    d.choosing = true
+    assert step_screen(d, mut w, mut sh) > 25
+
+    // Denied + DB error + Shortcut editing states
+    d.choosing = false
+    d.page = OPTIONS
+    d.denied = 5
+    d.db_error = "disk full"
+    d.bind = 0
+    d.chord = d.prefs.keys[0]
+    assert step_screen(d, mut w, mut sh) > 50
+
+    w.close()
+}
+
+test "command line parser handles zero-based args for tray, report, and db" {
+    let a = parse_args_from(["--tray", "--db", "C:\\tmp\\r.sqlite"])
+    assert a.tray_only && a.report_id == 0 && a.db_override == "C:\\tmp\\r.sqlite"
+    let b = parse_args_from(["--report", "42"])
+    assert !b.tray_only && b.report_id == 42 && b.db_override == ""
+    let c = parse_args_from(["--open-report", "99", "--tray"])
+    assert c.tray_only && c.report_id == 99
+}
+
+test "profile editor adjustments clamp consistently and round-trip cleanly" {
+    let p = default_profile()
+    adjust(mut p, change(SIZE_TEXT, 100))
+    assert p.font == 40
+    adjust(mut p, change(SIZE_TEXT, -100))
+    assert p.font == 10
+    adjust(mut p, change(CHANGE_SCALE, 500))
+    assert p.scale == 250
+    adjust(mut p, change(OPACITY, -200))
+    assert p.opacity == 0
+    adjust(mut p, pick(CORNER, 4))
+    adjust(mut p, change(CUSTOM_X, 55))
+    adjust(mut p, change(CUSTOM_Y, 80))
+    adjust(mut p, pick(INK, 0x4cc38a))
+    adjust(mut p, pick(BACK, 0x050608))
+    adjust(mut p, pick(PRESET, 3))
+    adjust(mut p, intent(FLOW))
+    adjust(mut p, pick(METRIC, 9))
+    adjust(mut p, pick(PRIOR, 1))
+
+    let encoded = profile_save(p)
+    let decoded = profile_load(encoded, default_profile())
+    assert decoded.font == 10 && decoded.scale == 250 && decoded.opacity == 0
+    assert decoded.position == 4 && decoded.x == 60 && decoded.y == 85
+    assert decoded.text == 0x4cc38a && decoded.back == 0x050608 && decoded.preset == 3
+    assert decoded.layouts[2].horizontal == p.layouts[2].horizontal
+    assert decoded.layouts[2].count == p.layouts[2].count
+    assert decoded.layouts[2].order[0] == p.layouts[2].order[0]
+}
+
+test "live timeline inspection aligns absolute sensor timestamps using exact session origin" {
+    let d = Desk {
+        origin: 5000000,
+        readings: Readings {
+            stats: Summary { count: 4, gaps: 1 },
+            frames: [
+                Frame { at_us: 10000, dt_us: 8000, pid: 7, chain: 1 },
+                Frame { at_us: 18000, dt_us: 8000, pid: 7, chain: 1 },
+                Frame { at_us: 68000, dt_us: 50000, flags: STUTTER | SPIKE, pid: 7, chain: 1 },
+                Frame { at_us: 76000, dt_us: 0, flags: GAP, pid: 7, chain: 1 },
+                Frame { at_us: 84000, dt_us: 8000, pid: 7, chain: 1 },
+            ],
+            sensors: [
+                Sensor { at_us: 5065000, cpu: 71.0, gpu: 96.0 },
+                Sensor { at_us: 6100000, cpu: 20.0, gpu: 30.0 },
+            ],
+        },
+    }
+    live_inspect(mut d, intent(WORST))
+    assert d.frozen.pinned && d.frozen.selected == 2
+    assert d.frozen.sensors[0].at_us == 65000
+    let ns = nearest(d.frozen.sensors.view_of(), d.frozen.frames[d.frozen.selected].at_us)
+    assert ns.cpu == 71.0 && ns.gpu == 96.0
+    live_inspect(mut d, change(STEP, 1))
+    assert d.frozen.selected == 3
+}
+
+test "structured PoolTasks writer, capture, and probe channels start and shut down cleanly" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        Sql,
+        TimerHost,
+        PresentHost,
+    } {
+        let hz = frequency()
+        let commands = std.sync.Channel.new<Control>(16)
+        let events = std.sync.Channel.new<Signal>(16)
+        let snapshots = std.sync.Channel.new<Snapshot>(4)
+        let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+
+        scope(max_concurrency = 3) {
+            let w_writer = fork { writer_loop(":memory:", 0, disk, events) }
+            let w_capture = fork { capture_loop(hz, 0, commands, events, snapshots, disk) }
+
+            commands.close()
+            let _ = std.tasks.Task.join(move w_capture)
+            let _ = std.tasks.Task.join(move w_writer)
+        }
+
+        assert std.sync.Channel.into_vec<Control>(move commands).len() == 0
+        assert std.sync.Channel.into_vec<Signal>(move events).len() == 0
+        assert std.sync.Channel.into_vec<Snapshot>(move snapshots).len() == 0
+        assert std.sync.Channel.into_vec<Parcel>(move disk).len() == 0
+    }
+}
+
+test "controller handles report paging, compare, delete/clear confirmation, profile inheritance and shortcut conflicts" {
+    provide { Sql, Shell, GameHost, LayerHost, TimerHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("redline_ctrl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "state.sqlite")?
+
+        let db = db_open(path)
+        assert db.ok
+        let r1 = test_sample_run(0, "Alpha.exe", true, 120.0, 11.2, 4, "566.14", 1920, 1080)
+        r1.id = db_start(db, r1)
+        let frames: Vec<Frame> = []
+        for i in 0u64..1100 { frames.push(Frame { at_us: (i + 1) * 8000, dt_us: 8000, pid: 10, chain: 1 }) }
+        assert db_append(db, r1.id, frames.view_of(), [Sensor { at_us: 1000000, cpu: 44.0, gpu: 82.0 }])
+        assert db_finish(db, r1)
+
+        let r2 = test_sample_run(0, "Alpha.exe", true, 145.0, 8.9, 1, "566.36", 2560, 1440)
+        r2.id = db_start(db, r2)
+        assert db_append(db, r2.id, frames[..20], [])
+        assert db_finish(db, r2)
+
+        let c = Controller { db: move db, hz: frequency() }
+        c.desk.db_path = path.clone()
+        c.desk.global = default_profile()
+        c.desk.style = c.desk.global
+        c.desk.preview = c.desk.global
+        c.desk.game = Game { pid: 10, born: 1, name: "Alpha.exe", width: 1920, height: 1080 }
+
+        let tray = Tray {}
+        let commands = std.sync.Channel.new<Control>(16)
+        let requests = std.sync.Channel.new<ProbeRequest>(8)
+
+        // Open report and page through raw timeline (>1024 frames)
+        ctrl_apply_intent(mut c, pick(LOAD_RUN, r1.id.to_u64()), mut tray, commands, requests)
+        assert c.desk.library.report.id == r1.id
+        assert c.desk.library.trace.frames.len() == 1024 && c.desk.library.trace.total == 1100
+        ctrl_apply_intent(mut c, intent(LAST_PAGE), mut tray, commands, requests)
+        assert c.desk.library.trace.offset == 76
+
+        // Compare A and B + clear
+        ctrl_apply_intent(mut c, pick(COMPARE_A, r1.id.to_u64()), mut tray, commands, requests)
+        ctrl_apply_intent(mut c, pick(COMPARE_B, r2.id.to_u64()), mut tray, commands, requests)
+        assert c.desk.library.left.id == r1.id && c.desk.library.right.id == r2.id
+        ctrl_apply_intent(mut c, intent(CLEAR_COMPARE), mut tray, commands, requests)
+        assert c.desk.library.left.id == 0 && c.desk.library.right.id == 0
+
+        // Per-game overlay override -> save -> reload -> reset restores inheritance
+        ctrl_apply_intent(mut c, pick(EDIT_SCOPE, 1), mut tray, commands, requests)
+        ctrl_apply_intent(mut c, change(CHANGE_SCALE, 30), mut tray, commands, requests)
+        ctrl_apply_intent(mut c, change(OPACITY, -100), mut tray, commands, requests)
+        assert c.desk.edited && c.desk.preview.scale == 130 && c.desk.preview.opacity == 0
+        ctrl_apply_intent(mut c, intent(SAVE_PROFILE), mut tray, commands, requests)
+        assert !c.desk.edited && c.desk.overridden && c.desk.style.scale == 130 && c.desk.global.scale == 100
+        ctrl_apply_intent(mut c, intent(RESET_PROFILE), mut tray, commands, requests)
+        assert !c.desk.overridden && c.desk.style.scale == 100
+
+        // Shortcut conflict rejection without modifying saved bindings
+        ctrl_apply_intent(mut c, pick(EDIT_KEYS, 0), mut tray, commands, requests)
+        let orig0 = c.desk.prefs.keys[0]
+        c.desk.chord = c.desk.prefs.keys[1]
+        ctrl_apply_intent(mut c, intent(KEY_SAVE), mut tray, commands, requests)
+        assert c.desk.prefs.keys[0] == orig0 && c.desk.bind_error.len > 0
+        ctrl_apply_intent(mut c, intent(KEY_CANCEL), mut tray, commands, requests)
+        assert c.desk.bind == 10
+
+        // Two-step delete confirmation and cancel
+        ctrl_apply_intent(mut c, pick(DELETE_RUN, r2.id.to_u64()), mut tray, commands, requests)
+        assert c.desk.library.deleting == r2.id
+        ctrl_apply_intent(mut c, intent(CANCEL_DELETE), mut tray, commands, requests)
+        assert c.desk.library.deleting == 0
+        ctrl_apply_intent(mut c, pick(DELETE_RUN, r2.id.to_u64()), mut tray, commands, requests)
+        ctrl_apply_intent(mut c, intent(CONFIRM_DELETE), mut tray, commands, requests)
+        assert report_get(c.db, r2.id) is .None
+
+        // Two-step clear all confirmation
+        ctrl_apply_intent(mut c, intent(CLEAR), mut tray, commands, requests)
+        assert c.desk.library.clearing
+        ctrl_apply_intent(mut c, intent(CANCEL_CLEAR), mut tray, commands, requests)
+        assert !c.desk.library.clearing
+        ctrl_apply_intent(mut c, intent(CLEAR), mut tray, commands, requests)
+        ctrl_apply_intent(mut c, intent(CONFIRM_CLEAR), mut tray, commands, requests)
+        assert report_list(c.db, "", 0, 0, 10).is_empty()
+
+        // History disable persists across DB reopen
+        ctrl_apply_intent(mut c, intent(RECORD_HISTORY), mut tray, commands, requests)
+        assert !c.desk.prefs.history
+        db_close(move c.db)
+        let reopened = db_open(path)
+        defer db_close(move reopened)
+        assert !prefs_load(db_get(reopened, "prefs")).history
+
+        let _ = std.sync.Channel.into_vec<Control>(move commands)
+        let _ = std.sync.Channel.into_vec<ProbeRequest>(move requests)
+    }
+}
+
+test "dashboard renders real D3D12 offscreen frames across all eight screens" {
+    provide { ui.WindowHost, std.sys.SystemEnv } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(1160.0, 740.0, "Redline", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if !sh.is_open() { return }
+        defer sh.close()
+        let _ = sh.font(ui.FACE_REGULAR, "Segoe UI", 1u8)
+        let _ = sh.font(ui.FACE_MEDIUM, "Segoe UI", 2u8)
+        let _ = sh.font(ui.FACE_SEMIBOLD, "Segoe UI", 3u8)
+        let _ = sh.font(ui.FACE_BOLD, "Segoe UI", 4u8)
+        let _ = sh.font(ui.FACE_TABULAR_MONO, "Consolas", 1u8)
+
+        let d = Desk {
+            game: Game { hwnd: 1, pid: 4242, born: 999, name: "ValidationScene.exe", width: 1920, height: 1080 },
+            focused: true,
+            visible: true,
+            started: true,
+            db_path: "C:\\Users\\Player\\AppData\\Local\\Redline\\redline.sqlite",
+            global: default_profile(),
+            style: default_profile(),
+            preview: default_profile(),
+            readings: Readings {
+                fps: 143.2,
+                ms: 6.98,
+                duration: 94000000,
+                stats: Summary { count: 4800, elapsed_us: 33500000, avg: 143.3, low1: 111.8, low01: 92.4, median: 6.92, p95: 8.15, p99: 9.74, p999: 15.6, worst: 31.4, jitter: 1.08, stutters: 2, gaps: 1, lost: 0 },
+                sensor: Sensor { at_us: 2000000, cpu: 41.5, cpu_mhz: 4480.0, gpu: 86.0, gpu_c: 66.0, gpu_mhz: 2520.0, gpu_mem_mhz: 8000.0, gpu_w: 118.4, vram: 4294967296, vram_total: 6442450944, ram: 11811160064, ram_total: 17179869184, core_count: 12, cores: [52, 48, 39, 44, 61, 37, 29, 34, 42, 38, 45, 31, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] },
+                hardware: Hardware { cpu: "Intel Core i5 (12 threads)", gpu: "NVIDIA GeForce RTX 4050 Laptop GPU", driver: "32.0.15.6636", vendor: "NVIDIA" },
+            },
+            origin: 1000000,
+        }
+        for i in 0u64..180 {
+            let dt = if i == 62 { 31400u64 } else if i == 118 { 24800u64 } else { 6800u64 + (i * 37) % 1400 }
+            let flags = if i == 62 || i == 118 { STUTTER | SPIKE } else if i == 90 { GAP } else { 0u32 }
+            d.readings.frames.push(Frame { at_us: (i + 1) * 7000, dt_us: if i == 90 { 0 } else { dt }, flags, pid: 4242, chain: 0x7ff01000 })
+        }
+        d.readings.sensors.push(Sensor { at_us: 1430000, cpu: 43.0, gpu: 88.0, gpu_c: 67.0, vram: 4294967296, vram_total: 6442450944, ram: 11811160064, ram_total: 17179869184 })
+        d.library.recent.push(test_sample_run(1, "ValidationScene.exe", true, 141.2, 9.8, 3, "32.0.15.6614", 1920, 1080))
+        d.library.recent.push(test_sample_run(2, "ValidationScene.exe", true, 154.6, 8.4, 1, "32.0.15.6636", 1920, 1080))
+        d.library.rows.push(test_sample_run(1, "ValidationScene.exe", true, 141.2, 9.8, 3, "32.0.15.6614", 1920, 1080))
+        d.library.games.push("ValidationScene.exe")
+        d.library.left = test_sample_run(1, "ValidationScene.exe", true, 141.2, 9.8, 3, "32.0.15.6614", 1920, 1080)
+        d.library.right = test_sample_run(2, "ValidationScene.exe", true, 154.6, 8.4, 1, "32.0.15.6636", 1920, 1080)
+
+        let shot_dir = std.sys.Env.var("REDLINE_SHOTS_DIR") ?? ""
+        let w = ui.Scene.open<Intent>(512, 1160.0, 740.0)
+        defer w.close()
+        let sz = sh.pixel_size()
+        assert !sz.is_empty()
+        let px = std.buf.filled<u8>(sz.byte_len(), 0u8)
+
+        for p in 0u32..8 {
+            d.page = p
+            if p == LIVE { live_inspect(mut d, intent(WORST)) } else { d.frozen = Timeline {} }
+            w.invalidate()
+            let kind = w.step_host(d, mut sh)
+            let _ = sh.present_offscreen(mut w, kind, false)
+            let got = {
+                let dst: [u8] = std.buf.slice_u8_mut(mut px, 0u64, sz.byte_len())
+                sh.read_pixels(mut dst)
+            }
+            assert got == sz.byte_len()
+            // Verify non-blank D3D12 rendered pixels (graphite UI + lit ink).
+            let lit = 0u64
+            let step = std.num.max(4u64, sz.byte_len() / 4000)
+            let off = 0u64
+            while off + 3 < sz.byte_len() {
+                if px.get(off) > 40u8 || px.get(off + 1) > 40u8 || px.get(off + 2) > 40u8 { lit += 1 }
+                off += step
+            }
+            assert lit > 20
+            if shot_dir.len > 0 {
+                let _ = sh.screenshot("$shot_dir\\screen_$p.png")
+            }
+        }
+    }
+}

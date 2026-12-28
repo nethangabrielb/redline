@@ -1,0 +1,346 @@
+namespace redline
+
+pub extern service LayerHost {
+    fn create(ex: u32, @ptr cls: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn place(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn update(hwnd: u64, screen: u64, @ptr dst: [i32], @ptr size: [i32], dc: u64, @ptr src: [i32], key: u32, @ptr blend: [u8], flags: u32) -> i32 = "UpdateLayeredWindow"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn client(hwnd: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect"
+    fn screen(hwnd: u64, @ptr mut pt: [i32]) -> i32 = "ClientToScreen"
+    fn monitor(hwnd: u64, mode: u32) -> u64 = "MonitorFromWindow"
+    fn dpi(monitor: u64, kind: u32, @ptr mut x: [u32], @ptr mut y: [u32]) -> i32 = "GetDpiForMonitor"
+    fn dc(screen: u64) -> u64 = "CreateCompatibleDC"
+    fn release(dc: u64) -> i32 = "DeleteDC"
+    fn bitmap(dc: u64, @ptr header: [i32], usage: u32, @ptr mut bits: [u64], section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete(obj: u64) -> i32 = "DeleteObject"
+    fn font(height: i32, width: i32, angle: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, family: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn ink(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn extent(dc: u64, @ptr text: [u16], count: i32, @ptr mut size: [i32]) -> i32 = "GetTextExtentPoint32W"
+    fn clear(dc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32 = "PatBlt"
+    fn text(dc: u64, x: i32, y: i32, @ptr text: [u16], count: i32) -> i32 = "TextOutW"
+    fn transparent(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn flush() -> i32 = "GdiFlush"
+}
+
+priv struct LayerLine {
+    value: str = ""
+    wide: Vec<u16> = []
+    size: [i32; 2] = [0i32; 2]
+}
+
+pub struct Layer {
+    hwnd: u64 = 0
+    shown: bool = false
+    dc: u64 = 0
+    font: u64 = 0
+    bitmap: u64 = 0
+    bits: u64 = 0
+    pitch: i32 = 0
+    rows: i32 = 0
+    em: i32 = 0
+    lines: Vec<LayerLine> = []
+    palette: [u32; 256] = [0u32; 256]
+    ink: u32 = 0
+    back: u32 = 0
+    opacity: u32 = 101
+    dirty: bool = true
+    graph: bool = false
+    last: Frame = Frame {}
+    samples: u64 = 0
+    width: i32 = 0
+    height: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+}
+
+pub fn layer_hide(mut layer: Layer) needs { LayerHost } {
+    if layer.shown {
+        let _ = LayerHost.show(layer.hwnd, 0)
+        layer.shown = false
+    }
+}
+
+pub fn layer_close(move layer: Layer) needs { LayerHost } {
+    if layer.hwnd != 0 { let _ = LayerHost.destroy(layer.hwnd) }
+    // Deleting the private memory DC deselects both owned objects.
+    if layer.dc != 0 { let _ = LayerHost.release(layer.dc) }
+    if layer.bitmap != 0 { let _ = LayerHost.delete(layer.bitmap) }
+    if layer.font != 0 { let _ = LayerHost.delete(layer.font) }
+}
+
+priv fn layer_init(mut l: Layer) -> bool needs { LayerHost } {
+    if l.hwnd == 0 {
+        let cls = [83u16, 84, 65, 84, 73, 67, 0]
+        // TOPMOST | NOACTIVATE | LAYERED | TRANSPARENT | TOOLWINDOW, WS_POPUP.
+        l.hwnd = LayerHost.create(0x080800a8, cls, 0, 0x80000000, 0, 0, 1, 1, 0, 0, 0, 0)
+        if l.hwnd == 0 { return false }
+    }
+    if l.dc == 0 {
+        l.dc = LayerHost.dc(0)
+        if l.dc == 0 { return false }
+        if LayerHost.ink(l.dc, 0xffffff) == 0xffffffff || LayerHost.transparent(l.dc, 1) == 0 {
+            let _ = LayerHost.release(l.dc)
+            l.dc = 0
+            return false
+        }
+    }
+    true
+}
+
+priv fn layer_em(font: u32, scale: u32, dpi: u32) -> i32 {
+    std.num.max(1, ((font * scale * dpi + 4800) / 9600).to_i32())
+}
+
+priv fn layer_type(mut l: Layer, em: i32) -> bool needs { LayerHost } {
+    // Consolas has fixed-width digits. ANTIALIASED_QUALITY requests a grayscale
+    // mask, never ClearType subpixels that would fringe over a moving scene.
+    let face = [67u16, 111, 110, 115, 111, 108, 97, 115, 0]
+    let handle = LayerHost.font(-em, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 49, face)
+    if handle == 0 { return false }
+    if LayerHost.select(l.dc, handle) == 0 {
+        let _ = LayerHost.delete(handle)
+        return false
+    }
+    if l.font != 0 { let _ = LayerHost.delete(l.font) }
+    l.font = handle
+    l.em = em
+    l.lines.clear()
+    l.dirty = true
+    true
+}
+
+priv fn layer_surface(mut l: Layer, w: i32, h: i32) -> bool needs { LayerHost } {
+    if w <= l.pitch && h <= l.rows { return true }
+    let pitch = std.num.max(l.pitch, (w + 63) & -64)
+    let rows = std.num.max(l.rows, h)
+    // Top-down BGRA; one plane and 32 bits per pixel share a header DWORD.
+    let header = [40i32, pitch, -rows, 0x200001, 0, 0, 0, 0, 0, 0]
+    let bits = [0u64]
+    let handle = LayerHost.bitmap(l.dc, header, 0, mut bits, 0, 0)
+    if handle == 0 { return false }
+    if bits[0] == 0 || LayerHost.select(l.dc, handle) == 0 {
+        let _ = LayerHost.delete(handle)
+        return false
+    }
+    if l.bitmap != 0 { let _ = LayerHost.delete(l.bitmap) }
+    l.bitmap = handle
+    l.bits = bits[0]
+    l.pitch = pitch
+    l.rows = rows
+    l.dirty = true
+    true
+}
+
+// Foreground coverage over the translucent backing, in premultiplied form.
+fn layer_color(ink: u32, back: u32, opacity: u32, mask: u32) -> u32 {
+    let bg = ((255 - mask) * opacity + 50) / 100
+    let rgb = (bg + mask) << 24
+    for shift in [0u32, 8, 16] {
+        let v = ((ink >> shift) & 255) * mask + ((back >> shift) & 255) * bg
+        rgb |= ((v + 127) / 255) << shift
+    }
+    rgb
+}
+
+fn layer_origin(style: Profile, x: i32, y: i32, free_w: i32, free_h: i32, inset: i32) -> [i32; 2] {
+    if style.position == 4 {
+        return [x + free_w * style.x.to_i32() / 100, y + free_h * style.y.to_i32() / 100]
+    }
+    let dx = std.num.min(inset, free_w / 2)
+    let dy = std.num.min(inset, free_h / 2)
+    let right = style.position == 1 || style.position == 2
+    let lower = style.position == 2 || style.position == 3
+    [x + if right { free_w - dx } else { dx }, y + if lower { free_h - dy } else { dy }]
+}
+
+priv fn layer_text(l: Layer, w: i32, h: i32, pad: i32, step: i32) -> bool needs { LayerHost, std.Unsafe } {
+    if LayerHost.clear(l.dc, 0, 0, w, h, 0x42) == 0 { return false }
+    let y = pad
+    for line in l.lines {
+        if y >= h { break }
+        if line.wide.len() > 0 && LayerHost.text(l.dc, pad * 2, y, line.wide.view_of(), line.wide.len().to_i32()) == 0 { return false }
+        y += step
+    }
+    if LayerHost.flush() == 0 { return false }
+    let pixels = std.ffi.MutPtr.from_raw<u32>(l.bits)
+    for row in 0..h.to_u64() {
+        let p = pixels.add(row * l.pitch.to_u64())
+        for x in 0..w.to_u64() {
+            p.write_at(x, l.palette[(p.read_at(x) & 255).to_u64()])
+        }
+    }
+    true
+}
+
+// Use real time horizontally (last five seconds); the vertical scale expands
+// beyond 33.33 ms for real stalls. Never connect across a discontinuity.
+fn layer_break(prev: Frame, f: Frame) -> bool {
+    (f.flags & (GAP | LOST)) != 0 || f.dt_us == 0 ||
+        (prev.at_us != 0 && (prev.pid != f.pid || prev.chain != f.chain || f.at_us <= prev.at_us))
+}
+
+priv fn layer_graph(l: Layer, top: i32, pad: i32, frames: [Frame]) needs { std.Unsafe } {
+    let stride = l.pitch.to_u64()
+    let pixels = std.ffi.MutPtr.from_raw<u32>(l.bits)
+    for y in top.to_u64()..l.height.to_u64() {
+        let p = pixels.add(y * stride)
+        for x in 0..l.width.to_u64() { p.write_at(x, l.palette[0]) }
+    }
+    let w = l.width - 4 * pad
+    let h = l.height - top - 2 * pad
+    if frames.len() == 0 || w < 2 || h < 4 { return }
+    let end = frames[frames.len() - 1].at_us
+    let start = end - std.num.min(5000000u64, end)
+    let first = frames.len() - 1
+    let peak = 33333u64
+    while first > 0 && frames[first - 1].at_us >= start { first -= 1 }
+    let prev = Frame {}
+    for i in first..frames.len() {
+        let f = frames[i]
+        if !layer_break(prev, f) { peak = std.num.max(peak, f.dt_us) }
+        prev = f
+    }
+    let plot = pixels.add(top.to_u64() * stride + (2 * pad).to_u64())
+    let stroke = std.num.min(h, std.num.max(1i32, l.em / 12))
+    let last_x = 0i32
+    let last_y = 0i32
+    let linked = false
+    prev = Frame {}
+    for i in first..frames.len() {
+        let f = frames[i]
+        let age = end - std.num.min(f.at_us, end)
+        let x = w - 1 - (age * (w - 1).to_u64() / 5000000).to_i32()
+        if layer_break(prev, f) {
+            // Broken amber rail: missing capture, not a zero or a slow frame.
+            for y in 0..h.to_u64() {
+                if (y / pad.to_u64()) % 2 == 0 { plot.write_at(y * stride + x.to_u64(), 0xffffbc55) }
+            }
+            linked = false
+        } else {
+            let y = h - stroke - (f.dt_us.to_f64() / peak.to_f64() * (h - stroke).to_f64()).to_i32()
+            if !linked { last_x = x; last_y = y }
+            // Preserve multiple peaks that land in the same time column.
+            let dx = x - last_x
+            let dy = y - last_y
+            let steps = std.num.max(1i32, std.num.max(dx, dy.abs()))
+            for j in 0..(steps + 1).to_u64() {
+                let px = last_x + dx * j.to_i32() / steps
+                let py = last_y + dy * j.to_i32() / steps
+                for k in 0..stroke.to_u64() {
+                    plot.write_at((py.to_u64() + k) * stride + px.to_u64(), l.palette[255])
+                }
+            }
+            if (f.flags & STUTTER) != 0 {
+                for tick in 0..(2 * pad).to_u64() {
+                    plot.write_at((h.to_u64() + tick) * stride + x.to_u64(), 0xffff515b)
+                }
+            }
+            last_x = x
+            last_y = y
+            linked = true
+        }
+        prev = f
+    }
+}
+
+priv fn layer_prepare(mut l: Layer, style: Profile, content: OverlayContent, frames: [Frame], rect: [i32], dpi: u32) -> bool needs { LayerHost, std.Unsafe } {
+    if !layer_init(mut l) { return false }
+    let em = layer_em(style.font, style.scale, dpi)
+    if l.em != em && !layer_type(mut l, em) { return false }
+    let pad = std.num.max(1i32, (em + 2) / 4)
+    let line_count = content.lines.len()
+    if l.lines.len() != line_count {
+        l.lines.truncate(std.num.min(l.lines.len(), line_count))
+        if l.lines.len() < line_count {
+            l.lines.reserve(line_count - l.lines.len())
+            while l.lines.len() < line_count { l.lines.push(LayerLine {}) }
+        }
+        l.dirty = true
+    }
+    let step = em
+    let width = if content.graph { 14 * em } else { em }
+    for i in 0..line_count {
+        if l.lines[i].value != content.lines[i] {
+            l.dirty = true
+            l.lines[i].wide.clear()
+            std.utf16.utf8_to_utf16_into(content.lines[i], mut l.lines[i].wide)
+            let size = [0i32; 2]
+            let n = l.lines[i].wide.len().to_i32()
+            if n > 0 && LayerHost.extent(l.dc, l.lines[i].wide.view_of(), n, mut size) == 0 { return false }
+            l.lines[i].size = size
+            l.lines[i].value = content.lines[i].clone()
+        }
+        width = std.num.max(width, l.lines[i].size[0])
+        step = std.num.max(step, l.lines[i].size[1])
+    }
+    width = std.num.min(rect[2], width + 4 * pad)
+    let text_h = std.num.min(rect[3], step * line_count.to_i32() + 2 * pad)
+    let height = if content.graph { std.num.min(rect[3], text_h + 3 * em) } else { text_h }
+    if !layer_surface(mut l, width, height) { return false }
+    if l.ink != style.text || l.back != style.back || l.opacity != style.opacity {
+        l.ink = style.text
+        l.back = style.back
+        l.opacity = style.opacity
+        for i in 0..256u64 { l.palette[i] = layer_color(l.ink, l.back, l.opacity, i.to_u32()) }
+        l.dirty = true
+    }
+    if l.width != width || l.height != height || l.graph != content.graph {
+        l.width = width
+        l.height = height
+        l.graph = content.graph
+        l.dirty = true
+    }
+    let pt = layer_origin(style, rect[0], rect[1], rect[2] - width, rect[3] - height, 2 * pad)
+    let last = if content.graph && frames.len() > 0 { frames[frames.len() - 1] } else { Frame {} }
+    let plot = content.graph && (l.dirty || frames.len() != l.samples || last.at_us != l.last.at_us ||
+        last.flags != l.last.flags || last.chain != l.last.chain || last.pid != l.last.pid || last.dt_us != l.last.dt_us)
+    if l.dirty && !layer_text(l, width, text_h, pad, step) { return false }
+    if plot { layer_graph(l, text_h, pad, frames) }
+    if l.dirty || plot {
+        let blend = [0u8, 0, 255, 1]
+        if LayerHost.update(l.hwnd, 0, pt, [width, height], l.dc, [0i32, 0], 0, blend, 2) == 0 { return false }
+        l.dirty = false
+        l.samples = frames.len()
+        l.last = last
+    }
+    if !l.shown || l.x != pt[0] || l.y != pt[1] {
+        // HWND_TOPMOST, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW.
+        if LayerHost.place(l.hwnd, 0xffffffffffffffff, pt[0], pt[1], 0, 0, 0x51) == 0 { return false }
+        l.shown = true
+        l.x = pt[0]
+        l.y = pt[1]
+    }
+    true
+}
+
+pub fn layer_draw(mut layer: Layer, game_hwnd: u64, style: Profile, content: OverlayContent, frames: [Frame]) -> bool needs { LayerHost, std.Unsafe } {
+    if game_hwnd == 0 || LayerHost.foreground() != game_hwnd || LayerHost.iconic(game_hwnd) != 0 ||
+        LayerHost.visible(game_hwnd) == 0 || (content.lines.len() == 0 && !content.graph) {
+        layer_hide(mut layer)
+        return true
+    }
+    let rect = [0i32; 4]
+    let dpi_x = [0u32]
+    let dpi_y = [0u32]
+    if LayerHost.client(game_hwnd, mut rect) == 0 || LayerHost.screen(game_hwnd, mut rect) == 0 ||
+        LayerHost.dpi(LayerHost.monitor(game_hwnd, 2), 0, mut dpi_x, mut dpi_y) != 0 {
+        layer_hide(mut layer)
+        return false
+    }
+    if rect[2] <= 0 || rect[3] <= 0 {
+        layer_hide(mut layer)
+        return true
+    }
+    if !layer_prepare(mut layer, style, content, frames, rect, dpi_x[0]) {
+        layer_hide(mut layer)
+        layer.dirty = true
+        return false
+    }
+    if LayerHost.foreground() != game_hwnd { layer_hide(mut layer) }
+    true
+}

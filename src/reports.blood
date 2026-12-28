@@ -1,0 +1,195 @@
+namespace redline
+
+pub fn report_get(db: Db, id: i64) -> Option<Run> needs { Sql } {
+    let s = sql_prepare(db, c"SELECT * FROM runs WHERE finished=1 AND id=?")
+    if s == 0 { return .None }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 || Sql.step(s) != SQL_ROW { return .None }
+    .Some(sql_read_run(s))
+}
+
+priv fn report_page(db: Db, query: std.ffi.CStr, kind: u32, offset: u64, limit: u64) -> u64 needs { Sql } {
+    if kind > 2 || limit == 0 || offset > std.i64.MAX.to_u64() { return 0 }
+    let s = sql_prepare(db, query)
+    if s == 0 { return 0 }
+    if Sql.integer(s, 1, std.num.min(limit, std.i64.MAX.to_u64()).to_i64()) != 0 ||
+        Sql.integer(s, 2, offset.to_i64()) != 0 ||
+        (kind != 0 && Sql.integer(s, 3, kind.to_i64() - 1) != 0) {
+        sql_drop(s)
+        return 0
+    }
+    s
+}
+
+pub fn report_list(db: Db, game: str, kind: u32, offset: u64, limit: u64) -> Vec<Run> needs { Sql } {
+    let query = if game == "" {
+        if kind == 0 { c"SELECT * FROM runs WHERE finished=1 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+        else { c"SELECT * FROM runs WHERE finished=1 AND benchmark=?3 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+    } else {
+        if kind == 0 { c"SELECT * FROM runs WHERE finished=1 AND game=?4 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+        else { c"SELECT * FROM runs WHERE finished=1 AND game=?4 AND benchmark=?3 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+    }
+    let s = report_page(db, query, kind, offset, limit)
+    if s == 0 { return [] }
+    defer sql_drop(s)
+    if game != "" && !sql_bind(s, 4, game) { return [] }
+    let rows: Vec<Run> = []
+    let rc = Sql.step(s)
+    while rc == SQL_ROW {
+        rows.push(sql_read_run(s))
+        rc = Sql.step(s)
+    }
+    if rc != SQL_DONE { return [] }
+    rows
+}
+
+pub fn report_games(db: Db, kind: u32, offset: u64, limit: u64) -> Vec<str> needs { Sql } {
+    let query = if kind == 0 { c"SELECT DISTINCT game FROM runs WHERE finished=1 ORDER BY game LIMIT ?1 OFFSET ?2" }
+        else { c"SELECT DISTINCT game FROM runs WHERE finished=1 AND benchmark=?3 ORDER BY game LIMIT ?1 OFFSET ?2" }
+    let s = report_page(db, query, kind, offset, limit)
+    if s == 0 { return [] }
+    defer sql_drop(s)
+    let names: Vec<str> = []
+    let rc = Sql.step(s)
+    while rc == SQL_ROW {
+        names.push(sql_text(s, 0))
+        rc = Sql.step(s)
+    }
+    if rc != SQL_DONE { return [] }
+    names
+}
+
+pub fn report_delete(db: Db, id: i64) -> bool needs { Sql } {
+    sql_change(db, c"DELETE FROM runs WHERE finished=1 AND id=?", id) && Sql.changes(db.handle) == 1
+}
+
+pub fn report_clear(db: Db) -> bool needs { Sql } {
+    sql_exec(db, c"DELETE FROM runs WHERE finished=1")
+}
+
+pub fn report_prune(db: Db, before: i64) -> bool needs { Sql } {
+    sql_change(db, c"DELETE FROM runs WHERE finished=1 AND started<?", before)
+}
+
+// Descending, zero-based ranks. Every rank sharing a prefix uses the same
+// histogram. Sum skipped buckets once per rank; ties are split at the leaf.
+@derive(Copy)
+priv struct ReportRank {
+    prefix: u64 = 0
+    skip: u64 = 0
+    above: u64 = 0
+    base: u64 = 0
+}
+
+@derive(Copy)
+priv struct ReportBin {
+    count: u64 = 0
+    sum: u64 = 0
+}
+
+priv const REPORT_RADIX: u64 = 2048
+
+priv fn report_select(mut ranks: [ReportRank], bins: [ReportBin]) -> bool {
+    for i in 0..ranks.len() {
+        let digit = REPORT_RADIX
+        while digit != 0 {
+            digit -= 1
+            let bin = bins[ranks[i].base + digit]
+            if ranks[i].skip < bin.count {
+                ranks[i].prefix = ranks[i].prefix * REPORT_RADIX + digit
+                break
+            }
+            if digit == 0 { return false }
+            ranks[i].skip -= bin.count
+            ranks[i].above += bin.sum
+        }
+    }
+    true
+}
+
+priv fn report_low(rank: ReportRank, k: u64) -> f64 {
+    stats_rate(k, rank.above + (rank.skip + 1) * rank.prefix)
+}
+
+pub fn report_exact(db: Db, run: Run) -> Summary needs { Sql } {
+    let result = run.stats
+    let n = result.count
+    let stored = sql_count(db, run.id, false)
+    if stored < 0 || n > stored.to_u64() || result.gaps != stored.to_u64() - n || result.elapsed_us < n { return Summary {} }
+    let total = stored.to_u64()
+    let small = n <= 131072
+    let times = Vec.with_capacity<u64>(if small { n } else { 0 })
+    let k1 = stats_tail(n, 100)
+    let k01 = stats_tail(n, 1000)
+    let ranks = [ReportRank {}; 7]
+    let shift = 0u64
+    if !small {
+        ranks[0].skip = k01 - 1
+        ranks[1].skip = n / 1000
+        ranks[2].skip = k1 - 1
+        ranks[3].skip = n / 100
+        ranks[4].skip = n / 20
+        ranks[5].skip = (n - 1) / 2
+        ranks[6].skip = n / 2
+        shift = (63u64 - std.u64.leading_zeros(result.elapsed_us)) / 11 * 11
+    }
+    loop {
+        let prefixes = [0u64; 7]
+        let groups = 0u64
+        if !small {
+            for i in 0..7u64 {
+                if groups == 0 || prefixes[groups - 1] != ranks[i].prefix {
+                    prefixes[groups] = ranks[i].prefix
+                    groups += 1
+                }
+                ranks[i].base = (groups - 1) * REPORT_RADIX
+            }
+        }
+        let bins = Vec.filled<ReportBin>(groups * REPORT_RADIX, ReportBin {})
+        let start = 0u64
+        let seen = 0u64
+        let elapsed = 0u64
+        while start < total {
+            let size = std.num.min(8192u64, total - start)
+            let page = db_frames(db, run.id, start, size)
+            if page.len() != size { return Summary {} }
+            for f in page {
+                let dt = f.dt_us
+                if dt == 0 || (f.flags & (GAP | LOST)) != 0 { continue }
+                if seen == n || dt > result.elapsed_us - elapsed { return Summary {} }
+                seen += 1
+                elapsed += dt
+                if small {
+                    times.push(dt)
+                } else {
+                    let key = dt >> shift
+                    for g in 0..groups {
+                        if prefixes[g] == key / REPORT_RADIX {
+                            let index = g * REPORT_RADIX + key % REPORT_RADIX
+                            bins[index].count += 1
+                            bins[index].sum += dt
+                            break
+                        }
+                    }
+                }
+            }
+            start += size
+        }
+        if seen != n || elapsed != result.elapsed_us { return Summary {} }
+        if small {
+            times.sort_unstable()
+            stats_finish_sorted(mut result, times.view_of())
+            return result
+        }
+        if !report_select(mut ranks, bins) { return Summary {} }
+        if shift == 0 { break }
+        shift -= 11
+    }
+    result.low01 = report_low(ranks[0], k01)
+    result.low1 = report_low(ranks[2], k1)
+    result.p999 = ranks[1].prefix.to_f64() / 1000.0
+    result.p99 = ranks[3].prefix.to_f64() / 1000.0
+    result.p95 = ranks[4].prefix.to_f64() / 1000.0
+    result.median = (ranks[5].prefix.to_f64() + ranks[6].prefix.to_f64()) / 2000.0
+    result
+}

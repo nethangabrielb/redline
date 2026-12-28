@@ -1,0 +1,48 @@
+namespace redline
+
+// Control messages are reminders, not polling. No hardware handle is created
+// until an active recording or a visible surface asks for measurements.
+@derive(Copy)
+struct ProbeRequest {
+    active: bool = false
+    pid: u32 = 0
+    generation: u64 = 0
+}
+
+struct Probe {
+    generation: u64
+    sample: Sensor
+    hardware: Hardware
+}
+
+fn probe_loop(hz: u64, hwnd: u64, requests: std.sync.Channel<ProbeRequest>,
+    reports: std.sync.Channel<Probe>, commands: std.sync.Channel<Control>, events: std.sync.Channel<Signal>)
+    needs { SensorHost, TimerHost } {
+    while true {
+        let req = try { requests.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if !req.active { continue }
+        let sensors = sensors_open()
+        let info = sensors_info(sensors)
+        let due = 0u64
+        while req.active && !requests.is_closed() {
+            let now = monotonic(hz)
+            if now < due {
+                match requests.recv_timeout((due - now) * 1000) {
+                    Result.Ok { value } => { req = value; continue },
+                    Result.Err {} => {},
+                }
+                if requests.is_closed() { break }
+            }
+            let at = monotonic(hz)
+            due = at + 1000000
+            let reading = sensors_sample(mut sensors, req.pid, at)
+            if req.pid != 0 {
+                let next = Control { op: SAMPLE, generation: req.generation, at, sensor: reading, hardware: info.clone() }
+                if !commands.try_send(move next).is_ok() { announce(events, hwnd, Signal { kind: SENSOR_GAP, pid: req.pid }) }
+            }
+            let _ = reports.try_send(Probe { generation: req.generation, sample: reading, hardware: info.clone() })
+            if hwnd != 0 { let _ = TimerHost.wake(hwnd, 0, 0, 0) }
+        }
+        sensors_close(move sensors)
+    }
+}

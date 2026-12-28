@@ -1,0 +1,274 @@
+namespace redline
+
+const TARGET: u32 = 1
+const BENCHMARK: u32 = 2
+const CONFIGURE: u32 = 3
+const SAMPLE: u32 = 4
+const FOCUS: u32 = 5
+
+struct Control {
+    op: u32
+    generation: u64 = 0
+    at: u64 = 0
+    game: Game = Game {}
+    history: bool = false
+    visible: bool = false
+    graph: bool = false
+    hardware: Hardware = Hardware {}
+    sensor: Sensor = Sensor {}
+}
+
+struct Snapshot {
+    generation: u64
+    origin: u64 = 0
+    fps: f64 = 0.0
+    ms: f64 = 0.0
+    duration: u64 = 0
+    elapsed: u64 = 0
+    stats: Summary = Summary {}
+    bench: Summary = Summary {}
+    approximate: bool = false
+    frames: Vec<Frame> = []
+}
+
+struct Stream {
+    stats: Stats = Stats { ring: [], bins: [], occupied: [] }
+    journal: Journal = Journal {}
+    origin: u64 = 0
+    started: i64 = 0
+}
+
+struct Engine {
+    generation: u64 = 0
+    game: Game = Game {}
+    history: bool = false
+    visible: bool = false
+    graph: bool = false
+    hardware: Hardware = Hardware {}
+    picker: Picker = Picker {}
+    seq: Sequence = Sequence {}
+    session: Stream = Stream {}
+    bench: Stream = Stream {}
+    rec: Recording = Recording {}
+    announced: bool = false
+    warned: bool = false
+    last_publish: u64 = 0
+    last_loss: u64 = 0
+}
+
+priv fn stream_open(mut s: Stream, disk: std.sync.Channel<Parcel>, game: Game, automatic: bool, benchmark: bool, at: u64, utc: i64) {
+    s = Stream { stats: stats_new(), origin: at, started: utc }
+    if automatic || benchmark {
+        let run = Run { benchmark, game: game.name.clone(), origin_us: at, started: utc, width: game.width, height: game.height }
+        journal_begin(mut s.journal, disk, run)
+    }
+}
+
+priv fn stream_end(mut s: Stream, disk: std.sync.Channel<Parcel>, game: Game, info: Hardware, at: u64, interrupted: bool) {
+    if !s.journal.writing { return }
+    let run = Run { benchmark: s.journal.benchmark, started: s.started, origin_us: s.origin, duration_us: since(at, s.origin),
+        game: game.name.clone(), hardware: info.clone(), width: game.width, height: game.height,
+        stats: stats_summary(s.stats), interrupted }
+    journal_finish(mut s.journal, disk, move run, !stats_approximate(s.stats))
+}
+
+priv fn stream_push(mut s: Stream, disk: std.sync.Channel<Parcel>, frame: Frame) {
+    let f = Frame { at_us: since(frame.at_us, s.origin), ..frame }
+    let marked = stats_push(mut s.stats, f)
+    journal_frame(mut s.journal, disk, marked, frame.at_us)
+}
+
+priv fn stream_sensor(mut s: Stream, disk: std.sync.Channel<Parcel>, value: Sensor) {
+    if !s.journal.writing || value.at_us < s.origin { return }
+    let relative = Sensor { at_us: value.at_us - s.origin, ..value }
+    journal_sensor(mut s.journal, disk, relative, value.at_us)
+}
+
+priv fn stream_due(mut s: Stream, disk: std.sync.Channel<Parcel>, now: u64) {
+    if s.journal.writing && since(now, s.journal.flushed) >= 1000000 { journal_flush(mut s.journal, disk, now) }
+}
+
+// Input is already process-filtered. The first timestamp is an anchor, not
+// an interval. Invalid timestamps after startup become explicit gap records.
+priv fn selected_present(mut e: Engine, disk: std.sync.Channel<Parcel>, p: Present, hz: u64, utc: i64) {
+    if p.pid != e.game.pid || p.chain != e.picker.primary { return }
+    let at = micros(p.qpc, hz)
+    if e.session.origin == 0 {
+        if at == 0 { e.seq.gap |= GAP; return }
+        stream_open(mut e.session, disk, e.game, e.history, false, at, utc)
+        e.seq.last = at
+        if p.flags & LOST != 0 { e.seq.gap |= GAP | LOST }
+        return
+    }
+    let f = interval(mut e.seq, at, p)
+    stream_push(mut e.session, disk, f)
+    if recording_frame(mut e.rec, f) { stream_push(mut e.bench, disk, f) }
+}
+
+fn flush_prefix(mut e: Engine, disk: std.sync.Channel<Parcel>, hz: u64, utc: i64) {
+    let n = e.picker.pending.len()
+    for i in 0u64..n {
+        let p = e.picker.pending[i]
+        selected_present(mut e, disk, p, hz, utc)
+    }
+    e.picker.pending.clear()
+}
+
+fn process_present(mut e: Engine, disk: std.sync.Channel<Parcel>, p: Present, hz: u64, utc: i64) {
+    if p.pid != e.game.pid { return }
+    let ready = e.picker.selected
+    let changed = picker_observe(mut e.picker, p, hz)
+    if e.picker.overflow {
+        e.seq.gap |= GAP | LOST
+        e.picker.overflow = false
+    }
+    if !ready {
+        if changed { flush_prefix(mut e, disk, hz, utc) }
+        return
+    }
+    if changed { e.seq.gap |= GAP }
+    selected_present(mut e, disk, p, hz, utc)
+}
+
+fn start_bench(mut e: Engine, disk: std.sync.Channel<Parcel>, at: u64, utc: i64) -> u32 {
+    let ready = e.session.origin != 0 && e.session.stats.core.totals.count != 0 && since(at, e.seq.last) < 1000000
+    if !recording_toggle(mut e.rec, at, ready) { return BENCH_EMPTY }
+    if e.rec.stop != 0 { return BENCH_ENDING }
+    stream_open(mut e.bench, disk, e.game, false, true, at, utc)
+    if e.bench.journal.failed { e.rec = Recording {}; e.bench = Stream {}; return OVERFLOW }
+    BENCH_BEGAN
+}
+
+fn finish_bench(mut e: Engine, disk: std.sync.Channel<Parcel>, at: u64, interrupted: bool) -> u32 {
+    let empty = e.bench.stats.core.totals.count == 0
+    let end = if e.rec.stop != 0 { e.rec.stop } else { at }
+    stream_end(mut e.bench, disk, e.game, e.hardware, end, interrupted)
+    let failed = e.bench.journal.failed
+    e.rec = Recording {}
+    e.bench = Stream {}
+    if failed { OVERFLOW } else if empty { BENCH_EMPTY } else { 0u32 }
+}
+
+fn engine_end(mut e: Engine, disk: std.sync.Channel<Parcel>, at: u64, hz: u64, utc: i64, error: bool) -> u32 {
+    if !e.picker.selected && picker_select(mut e.picker, at, true) { flush_prefix(mut e, disk, hz, utc) }
+    if e.seq.gap & LOST != 0 && e.session.origin != 0 {
+        let marker = Frame { at_us: std.num.max(at, e.seq.last), flags: GAP | LOST, pid: e.game.pid, chain: e.picker.primary }
+        stream_push(mut e.session, disk, marker)
+        if recording_frame(mut e.rec, marker) { stream_push(mut e.bench, disk, marker) }
+    }
+    let result = 0u32
+    if e.rec.start != 0 { result = finish_bench(mut e, disk, at, error || e.rec.stop == 0 || e.rec.through < e.rec.stop) }
+    stream_end(mut e.session, disk, e.game, e.hardware, at, error)
+    if e.session.journal.failed && !e.warned { result = OVERFLOW }
+    result
+}
+
+fn engine_snapshot(e: Engine, now: u64) -> Snapshot {
+    let t = since(now, e.session.origin)
+    let n = std.num.min(e.session.stats.used, 640u64)
+    let x = Snapshot { generation: e.generation, origin: e.session.origin, fps: stats_live(e.session.stats, t), duration: t,
+        stats: stats_summary(e.session.stats), approximate: stats_approximate(e.session.stats), frames: Vec.filled<Frame>(n, Frame {}) }
+    let _ = stats_recent(e.session.stats, mut x.frames.items.slice_mut(0, n))
+    if n > 0 && x.fps > 0.0 { x.ms = x.frames[n - 1].dt_us.to_f64() / 1000.0 }
+    if e.rec.start != 0 {
+        x.bench = stats_summary(e.bench.stats)
+        x.elapsed = since(if e.rec.stop != 0 { e.rec.stop } else { now }, e.rec.start)
+        x.approximate = x.approximate || stats_approximate(e.bench.stats)
+    }
+    x
+}
+
+priv fn read_batch(mut e: Engine, disk: std.sync.Channel<Parcel>, mut batch: [Present], wait: u32, hz: u64) -> i32 needs { PresentHost, TimerHost } {
+    let lost = [0u64; 1]
+    let n = PresentHost.read(mut batch, wait, mut lost)
+    let utc = epoch()
+    if lost[0] != 0 { e.seq.gap |= GAP | LOST; e.last_loss = monotonic(hz) }
+    if n > 0 { for i in 0u64..n.to_u64() { process_present(mut e, disk, batch[i], hz, utc) } }
+    n
+}
+
+fn capture_loop(hz: u64, hwnd: u64, commands: std.sync.Channel<Control>, events: std.sync.Channel<Signal>,
+    snapshots: std.sync.Channel<Snapshot>, disk: std.sync.Channel<Parcel>) needs { PresentHost, TimerHost } {
+    let e = Engine {}
+    let batch = std.buf.filled<Present>(256, Present {})
+    let running = false
+    while true {
+        let msg = Control { op: 0 }
+        if !running {
+            msg = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
+        } else {
+            match commands.try_recv() {
+                Result.Ok { value } => { msg = move value },
+                Result.Err {} => { if commands.is_closed() { msg.op = TARGET } },
+            }
+        }
+        if msg.op == TARGET {
+            if running {
+                // Bounded final drain; never wait on another process or destroy
+                // a foreign ETW session. An unclosed benchmark is interrupted.
+                let until = monotonic(hz) + 200000
+                let rc = 1i32
+                while rc > 0 && monotonic(hz) < until { rc = read_batch(mut e, disk, mut batch.slice_mut(0, 256), 40, hz) }
+                PresentHost.stop()
+                let code = engine_end(mut e, disk, monotonic(hz), hz, epoch(), rc < 0)
+                if code != 0 { announce(events, hwnd, Signal { kind: code, pid: e.game.pid }) }
+                running = false
+            }
+            e = Engine {}
+            if msg.game.pid == 0 { continue }
+            let status = PresentHost.start(msg.game.pid)
+            if status != 0 { announce(events, hwnd, Signal { kind: TRACE_FAILED, code: status, pid: msg.game.pid }); continue }
+            running = true
+            e = Engine { game: move msg.game, generation: msg.generation, picker: picker_new(), history: msg.history, visible: msg.visible, graph: msg.graph }
+            announce(events, hwnd, Signal { kind: TRACE_STARTED, pid: e.game.pid })
+        } else if msg.op != 0 && msg.generation == e.generation {
+            if msg.op == BENCHMARK {
+                let outcome = if running { start_bench(mut e, disk, msg.at, epoch()) } else { BENCH_EMPTY }
+                announce(events, hwnd, Signal { kind: outcome, pid: e.game.pid })
+            } else if msg.op == CONFIGURE {
+                e.visible = msg.visible
+                e.graph = msg.graph
+                e.game.width = msg.game.width
+                e.game.height = msg.game.height
+                if e.history && !msg.history { stream_end(mut e.session, disk, e.game, e.hardware, msg.at, false) }
+                e.history = msg.history
+            } else if msg.op == FOCUS { e.seq.boundary = msg.at }
+            else if msg.op == SAMPLE {
+                e.hardware = move msg.hardware
+                stream_sensor(mut e.session, disk, msg.sensor)
+                if e.rec.stop == 0 || msg.at <= e.rec.stop { stream_sensor(mut e.bench, disk, msg.sensor) }
+            }
+        }
+        if !running { continue }
+        let n = read_batch(mut e, disk, mut batch.slice_mut(0, 256), if commands.len() == 0 { 40u32 } else { 0u32 }, hz)
+        let now = monotonic(hz)
+        if n < 0 {
+            PresentHost.stop()
+            let code = engine_end(mut e, disk, now, hz, epoch(), true)
+            if code != 0 { announce(events, hwnd, Signal { kind: code, pid: e.game.pid }) }
+            announce(events, hwnd, Signal { kind: TRACE_FAILED, pid: e.game.pid, code: (-n).to_u32(), interrupted: true })
+            e = Engine {}
+            running = false
+            continue
+        }
+        if !e.picker.selected && picker_select(mut e.picker, now, false) { flush_prefix(mut e, disk, hz, epoch()) }
+        if e.session.origin == 0 { continue }
+        if !e.announced && e.session.stats.core.totals.count > 0 {
+            e.announced = true
+            announce(events, hwnd, Signal { kind: FIRST_FRAME, pid: e.game.pid })
+        }
+        stream_due(mut e.session, disk, now)
+        stream_due(mut e.bench, disk, now)
+        if e.session.journal.failed && !e.warned { e.warned = true; announce(events, hwnd, Signal { kind: OVERFLOW }) }
+        if recording_done(e.rec, now) || e.bench.journal.failed {
+            let code = finish_bench(mut e, disk, now, e.rec.through < e.rec.stop)
+            if code != 0 { announce(events, hwnd, Signal { kind: code, pid: e.game.pid }) }
+        }
+        let cadence = if e.graph { 67000u64 } else { 250000u64 }
+        if e.visible && since(now, e.last_publish) >= cadence {
+            e.last_publish = now
+            if snapshots.len() == 0 { let _ = snapshots.try_send(engine_snapshot(e, now)) }
+        }
+    }
+    disk.close()
+}

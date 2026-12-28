@@ -1,0 +1,69 @@
+namespace redline
+
+priv fn test_engine(pid: u32, generation: u64, history: bool) -> Engine {
+    Engine { generation, game: Game { pid, name: "Signal.exe", width: 1920, height: 1080 }, history, picker: picker_new() }
+}
+
+priv fn test_feed(mut e: Engine, disk: std.sync.Channel<Parcel>, start: u64, n: u64) {
+    for i in start..(start + n) {
+        let p = Present { pid: e.game.pid, chain: 1, flags: 0x01000000, qpc: 1000000 + i * 10000 }
+        process_present(mut e, disk, p, 1000000, 1234)
+    }
+}
+
+test "exit while recording preserves complete valid benchmark intervals and marks interruption" {
+    provide { Sql } {
+        let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+        let e = test_engine(3, 5, true)
+        test_feed(mut e, disk, 0, 31)
+        assert start_bench(mut e, disk, 1300001, 1234) == BENCH_BEGAN
+        test_feed(mut e, disk, 31, 11)
+        stream_sensor(mut e.bench, disk, Sensor { at_us: 1350000, cpu: 98.0 })
+        let view = engine_snapshot(e, 1410001)
+        assert view.stats.count == 41 && view.bench.count == 10 && view.fps == 100.0
+        assert engine_end(mut e, disk, 1410002, 1000000, 1234, false) == 0
+        let db = db_open(":memory:")
+        defer db_close(move db)
+        let rows = Ledger {}
+        let packets = std.sync.Channel.into_vec(move disk)
+        for i in 0u64..packets.len() { assert ledger_write(db, mut rows, mut packets[i]).kind != NOT_SAVED }
+        let list = report_list(db, "", 0, 0, 10)
+        assert list.len() == 2 && list[0].interrupted && !list[1].interrupted
+        assert list[0].benchmark && list[0].parent == list[1].id
+        assert list[0].stats.count == 10 && list[0].stats.avg == 100.0 && list[0].origin_us == 1300001
+        let frames = db_frames(db, list[0].id, 0, 20)
+        assert frames[0].at_us == 19999 && frames[9].at_us == 109999
+        assert db_sensors(db, list[0].id, 49999, 49999)[0].cpu == 98.0
+    }
+}
+
+test "disabling history keeps only bounded live data, while an explicit benchmark still saves and stops at the hotkey" {
+    let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+    let e = test_engine(1, 1, false)
+    test_feed(mut e, disk, 0, 10001)
+    assert disk.len() == 0 && e.session.stats.used == 8192
+    assert start_bench(mut e, disk, 101000000, 1234) == BENCH_BEGAN
+    assert start_bench(mut e, disk, 101025000, 1234) == BENCH_ENDING
+    test_feed(mut e, disk, 10001, 5)
+    assert recording_done(e.rec, 101050000)
+    assert finish_bench(mut e, disk, 101100000, false) == 0
+    assert e.rec.start == 0 && e.session.stats.core.totals.count == 10005
+    let writes = std.sync.Channel.into_vec(move disk)
+    assert writes.len() == 3 && writes[2].run.stats.count == 2
+    assert !writes[2].run.interrupted && writes[2].run.duration_us == 25000
+}
+
+test "process restart, a lone timestamp and an empty benchmark never produce false success" {
+    let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+    let e = test_engine(44, 8, false)
+    test_feed(mut e, disk, 0, 1)
+    assert start_bench(mut e, disk, 1200000, 1234) == BENCH_EMPTY
+    assert engine_end(mut e, disk, 1200000, 1000000, 1234, false) == 0
+    e = test_engine(44, 9, false)
+    test_feed(mut e, disk, 100, 31)
+    assert e.session.stats.core.totals.count == 30 && e.session.stats.core.totals.gaps == 0
+    assert start_bench(mut e, disk, 2300000, 1234) == BENCH_BEGAN
+    assert finish_bench(mut e, disk, 2300100, false) == BENCH_EMPTY
+    let writes = std.sync.Channel.into_vec(move disk)
+    assert writes.len() == 2 && writes[1].run.stats.count == 0
+}

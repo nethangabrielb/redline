@@ -1,0 +1,170 @@
+namespace redline
+
+// Absolute Windows QPC values are converted once. Subtracting adjacent rounded
+// timestamps telescopes; rounding each delta instead would drift over time.
+pub shareable extern service TimerHost {
+    fn frequency(mut result: u64) -> i32 = "QueryPerformanceFrequency"
+    fn counter(mut result: u64) -> i32 = "QueryPerformanceCounter"
+    fn utc(mut result: u64) = "GetSystemTimeAsFileTime"
+    fn wake(w: u64, message: u32, a: u64, b: u64) -> i32 = "PostMessageA"
+    fn priority(thread: i64, value: i32) -> i32 = "SetThreadPriority"
+}
+
+fn frequency() -> u64 needs { TimerHost } {
+    let hz = 0u64
+    let _ = TimerHost.frequency(mut hz)
+    hz
+}
+
+fn micros(qpc: u64, hz: u64) -> u64 {
+    if hz == 0 { return 0 }
+    (qpc / hz) * 1000000 + (qpc % hz) * 1000000 / hz
+}
+
+fn monotonic(hz: u64) -> u64 needs { TimerHost } {
+    let qpc = 0u64
+    let _ = TimerHost.counter(mut qpc)
+    micros(qpc, hz)
+}
+
+fn epoch() -> i64 needs { TimerHost } {
+    let time = 0u64
+    TimerHost.utc(mut time)
+    (time / 10000000).to_i64() - 11644473600
+}
+
+fn since(now: u64, start: u64) -> u64 { if now > start { now - start } else { 0u64 } }
+
+// Startup retains a bounded prefix so chain selection does not silently lose
+// its first intervals. Discarded Presents still count on the chosen chain;
+// prefer a chain with completed Presents over a busy discarded-only helper.
+@derive(Copy)
+struct Candidate {
+    address: u64 = 0
+    count: u64 = 0
+    completed: u64 = 0
+}
+
+struct Picker {
+    chains: [Candidate; 16] = [Candidate {}; 16]
+    n: u64 = 0
+    begin: u64 = 0
+    primary: u64 = 0
+    selected: bool = false
+    previous: u64 = 0
+    challenger: u64 = 0
+    wins: u32 = 0
+    overflow: bool = false
+    pending: Vec<Present> = []
+}
+
+fn picker_new() -> Picker { Picker { pending: Vec.with_capacity<Present>(256) } }
+
+priv fn vote(mut p: Picker, e: Present) {
+    let i = 0u64
+    while i < p.n && p.chains[i].address != e.chain { i += 1 }
+    if i == p.n {
+        if i == 16 { p.overflow = true; return }
+        p.chains[i] = Candidate { address: e.chain }
+        p.n += 1
+    }
+    p.chains[i].count += 1
+    if e.flags >> 24 == 1 { p.chains[i].completed += 1 }
+}
+
+priv fn primary_vote(p: Picker) -> Candidate {
+    let best = Candidate {}
+    for i in 0u64..p.n {
+        let c = p.chains[i]
+        if c.completed > best.completed || (c.completed == best.completed && c.count > best.count) ||
+            (c.completed == best.completed && c.count == best.count && p.selected && c.address == p.primary) {
+            best = c
+        }
+    }
+    best
+}
+
+// Once selected, require a clear winner across two consecutive 500 ms
+// windows. Mark the first sample on a replacement, never join two timelines.
+fn picker_select(mut p: Picker, now: u64, force: bool) -> bool {
+    if p.n == 0 { return false }
+    let span = since(now, p.begin)
+    if !force && span < (if p.selected { 500000u64 } else { 250000u64 }) && p.pending.len() < 256 { return false }
+    let winner = primary_vote(p)
+    let change = !p.selected
+    if p.selected {
+        let old = Candidate {}
+        for i in 0u64..p.n { if p.chains[i].address == p.primary { old = p.chains[i] } }
+        if winner.address != p.primary && winner.count >= 2 &&
+            (winner.completed > old.completed * 2 || (winner.completed == old.completed && winner.count > old.count * 2)) {
+            if p.challenger == winner.address { p.wins += 1 } else { p.challenger = winner.address; p.wins = 1 }
+            change = p.wins >= 2
+        } else { p.wins = 0 }
+    }
+    if change { p.selected = true; p.primary = winner.address; p.wins = 0 }
+    p.begin = now
+    p.n = 0
+    change
+}
+
+fn picker_observe(mut p: Picker, e: Present, hz: u64) -> bool {
+    let now = micros(e.qpc, hz)
+    if p.begin == 0 { p.begin = now }
+    if !p.selected && p.pending.len() < 256 { p.pending.push(e) }
+    vote(mut p, e)
+    picker_select(mut p, now, false)
+}
+
+// A time reversal is not a new clock origin. Wait for a timestamp beyond the
+// high-water mark, and do not fabricate an interval across the discontinuity.
+@derive(Copy)
+struct Sequence {
+    last: u64 = 0
+    boundary: u64 = 0
+    gap: u32 = 0
+}
+
+fn interval(mut seq: Sequence, at: u64, event: Present) -> Frame {
+    let f = Frame { at_us: at, chain: event.chain, pid: event.pid, flags: event.flags | seq.gap }
+    seq.gap = 0
+    if at == 0 || at <= seq.last {
+        seq.gap = GAP
+        f.flags |= GAP
+        f.at_us = seq.last
+        return f
+    }
+    if seq.last < seq.boundary && at >= seq.boundary { f.flags |= GAP }
+    if seq.last != 0 && (f.flags & (GAP | LOST)) == 0 { f.dt_us = at - seq.last }
+    else if seq.last != 0 { f.flags |= GAP }
+    seq.last = at
+    f
+}
+
+@derive(Copy)
+struct Recording {
+    start: u64 = 0
+    stop: u64 = 0
+    through: u64 = 0
+}
+
+fn recording_toggle(mut r: Recording, at: u64, ready: bool) -> bool {
+    if r.stop != 0 || at == 0 { return false }
+    if r.start == 0 {
+        if !ready { return false }
+        r.start = at
+    } else {
+        if at < r.start { return false }
+        r.stop = at
+    }
+    true
+}
+
+fn recording_frame(mut r: Recording, x: Frame) -> bool {
+    if r.start == 0 { return false }
+    r.through = std.num.max(r.through, x.at_us)
+    x.at_us >= r.start && (r.stop == 0 || x.at_us <= r.stop) && x.dt_us <= x.at_us - r.start
+}
+
+fn recording_done(r: Recording, now: u64) -> bool {
+    r.stop != 0 && (r.through >= r.stop || since(now, r.stop) >= 2000000)
+}

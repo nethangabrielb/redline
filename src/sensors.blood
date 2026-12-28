@@ -1,0 +1,581 @@
+namespace redline
+
+@repr(C) @derive(Copy)
+priv struct SensorTime {
+    idle: u64 = 0
+    kernel: u64 = 0
+    user: u64 = 0
+    dpc: u64 = 0
+    interrupt: u64 = 0
+    interrupts: u32 = 0
+    padding: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorClock {
+    index: u32 = 0
+    max_mhz: u32 = 0
+    current: u32 = 0
+    limit: u32 = 0
+    idle_max: u32 = 0
+    idle_now: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorRam {
+    size: u32 = 64
+    load: u32 = 0
+    total: u64 = 0
+    available: u64 = 0
+    other: [u64; 5] = [0u64; 5]
+}
+
+@repr(C)
+priv struct SensorProcess {
+    size: u32 = 72
+    faults: u32 = 0
+    peak: u64 = 0
+    working: u64 = 0
+    other: [u64; 6] = [0u64; 6]
+}
+
+@repr(C)
+priv struct SensorAdapter {
+    name: [u16; 128] = [0u16; 128]
+    vendor: u32 = 0
+    device: u32 = 0
+    subsystem: u32 = 0
+    revision: u32 = 0
+    dedicated: u64 = 0
+    system: u64 = 0
+    shared: u64 = 0
+    luid: u64 = 0
+    flags: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorKmt {
+    luid: u64
+    handle: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorClose { handle: u32 }
+
+@repr(C) @derive(Copy)
+priv struct SensorAddress {
+    bus: u32 = 0
+    slot: u32 = 0
+    function: u32 = 0
+}
+
+@repr(C)
+priv struct SensorPci {
+    legacy: [u8; 16] = [0u8; 16]
+    domain: u32 = 0
+    bus: u32 = 0
+    slot: u32 = 0
+    device_id: u32 = 0
+    subsystem: u32 = 0
+    address: [u8; 32] = [0u8; 32]
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorCtlInit {
+    size: u32 = 36
+    version: u32 = 0
+    api: u32 = 65537
+    flags: u32 = 1
+    supported: u32 = 0
+    uid: [u32; 4] = [0u32; 4]
+}
+
+@repr(C) @derive(Copy)
+priv struct SensorItem {
+    supported: u32 = 0
+    units: u32 = 0
+    kind: u32 = 0
+    value: f64 = 0.0
+}
+
+@repr(C)
+priv struct SensorTelemetry {
+    size: u32 = 1024
+    version: u32 = 0
+    gpu: [SensorItem; 8] = [SensorItem {}; 8]
+    gpu_flags: u64 = 0
+    memory: [SensorItem; 7] = [SensorItem {}; 7]
+    memory_flags: u64 = 0
+    card_energy: SensorItem = SensorItem {}
+    psu: [u64; 35] = [0u64; 35]
+    fans: [SensorItem; 5] = [SensorItem {}; 5]
+    extra: [SensorItem; 9] = [SensorItem {}; 9]
+}
+
+pub shareable extern service SensorHost {
+    priv fn groups() -> u16 = "GetActiveProcessorGroupCount";
+    priv fn times(kind: u32, mut group: u16, length: u32, mut first: SensorTime, size: u32, mut written: u32) -> i32 = "NtQuerySystemInformationEx";
+    priv fn clocks(kind: u32, input: u64, size: u32, @ptr mut data: [SensorClock], capacity: u32) -> i32 = "CallNtPowerInformation";
+    priv fn ram(mut data: SensorRam) -> i32 = "GlobalMemoryStatusEx";
+    priv fn process(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn memory(handle: u64, mut data: SensorProcess, size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    priv fn close(handle: u64) -> i32 = "CloseHandle";
+    priv fn reg(key: u64, path: std.ffi.CStr, value: std.ffi.CStr, flags: u32, kind: u64, @ptr mut buf: [u8], mut size: u32) -> i32 = "RegGetValueA";
+    priv fn utf8(cp: u32, flags: u32, @ptr text: [u16], count: i32, @ptr mut buf: [u8], size: i32, replacement: u64, used: u64) -> i32 = "WideCharToMultiByte";
+    priv fn factory() -> u64 = "rl_sensor_factory";
+    priv fn release_factory(f: u64) = "rl_sensor_release_factory";
+    priv fn adapter(f: u64, index: u32, mut desc: SensorAdapter) -> i32 = "rl_sensor_adapter";
+    priv fn open_kmt(mut data: SensorKmt) -> i32 = "D3DKMTOpenAdapterFromLuid";
+    priv fn close_kmt(data: SensorClose) -> i32 = "D3DKMTCloseAdapter";
+    priv fn counts(luid: u64, mut nodes: u32, mut segments: u32) -> i32 = "rl_sensor_counts";
+    priv fn node(luid: u64, index: u32) -> i64 = "rl_sensor_node";
+    priv fn segment(luid: u64, index: u32, mut aperture: u32) -> i64 = "rl_sensor_segment";
+    priv fn driver(handle: u32) -> u64 = "rl_sensor_driver";
+    priv fn frequency(handle: u32) -> u64 = "rl_sensor_frequency";
+    priv fn perf(handle: u32, mut memory_hz: u64, mut temp: u32) -> i32 = "rl_sensor_perf";
+    priv fn counter(mut ticks: i64) -> i32 = "QueryPerformanceCounter";
+    priv fn rate(mut hz: i64) -> i32 = "QueryPerformanceFrequency";
+    priv fn load(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    priv fn free(dll: u64) -> i32 = "FreeLibrary";
+    priv fn symbol(dll: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @indirect priv fn invoke(fp: u64) -> i32;
+    @indirect priv fn shutdown(fp: u64, context: u64) -> i32;
+    @indirect priv fn query(fp: u64, mut result: u64) -> i32;
+    @indirect priv fn initialize(fp: u64, version: u64, mut system: u64) -> i32;
+    @indirect priv fn nv_count(fp: u64, mut count: u32) -> i32;
+    @indirect priv fn nv_device(fp: u64, index: u32, mut device: u64) -> i32;
+    priv fn address(handle: u32, mut data: SensorAddress) -> i32 = "rl_sensor_address";
+    @indirect priv fn nv_pci(fp: u64, device: u64, mut data: SensorPci) -> i32;
+    @indirect priv fn nv_read(fp: u64, device: u64, kind: u32, mut value: u32) -> i32;
+    @indirect priv fn nv_power(fp: u64, device: u64, mut value: u32) -> i32;
+    @indirect priv fn nv_load(fp: u64, device: u64, @ptr mut values: [u32]) -> i32;
+    @indirect priv fn ctl_init(fp: u64, mut args: SensorCtlInit, mut context: u64) -> i32;
+    @indirect priv fn ctl_count(fp: u64, context: u64, mut n: u32, devices: u64) -> i32;
+    @indirect priv fn ctl_devices(fp: u64, context: u64, mut count: u32, @ptr mut devices: [u64]) -> i32;
+    @indirect priv fn ctl_read(fp: u64, device: u64, mut data: SensorTelemetry) -> i32;
+    priv fn intel_id(fp: u64, device: u64, mut id: u64) -> i32 = "rl_sensor_intel_id";
+    priv fn amd_list(system: u64, mut list: u64) -> i32 = "rl_sensor_adlx_list";
+    priv fn amd_size(list: u64) -> u32 = "rl_sensor_adlx_size";
+    priv fn amd_at(list: u64, index: u32, mut device: u64) -> i32 = "rl_sensor_adlx_at";
+    priv fn amd_id(device: u64, mut id: u32) -> i32 = "rl_sensor_adlx_id";
+    priv fn amd_service(system: u64, mut service: u64) -> i32 = "rl_sensor_adlx_service";
+    priv fn amd_support(service: u64, device: u64, mut support: u64) -> i32 = "rl_sensor_adlx_support";
+    priv fn amd_supported(support: u64, slot: u32, mut value: u8) -> i32 = "rl_sensor_adlx_supported";
+    priv fn amd_current(service: u64, device: u64, mut metrics: u64) -> i32 = "rl_sensor_adlx_current";
+    priv fn amd_int(metrics: u64, slot: u32, mut value: i32) -> i32 = "rl_sensor_adlx_int";
+    priv fn amd_double(metrics: u64, slot: u32, mut value: f64) -> i32 = "rl_sensor_adlx_double";
+    priv fn amd_release(object: u64) = "rl_sensor_adlx_release";
+}
+
+priv struct SensorVendor {
+    dll: u64 = 0
+    stop: u64 = 0
+    context: u64 = 0
+    device: u64 = 0
+    service: u64 = 0
+    supported: [u8; 10] = [0u8; 10]
+    temperature: u64 = 0
+    clock: u64 = 0
+    power: u64 = 0
+    utilization: u64 = 0
+    seconds: f64 = -1.0
+    joules: f64 = -1.0
+}
+
+pub struct Sensors {
+    priv hardware: Hardware = Hardware {}
+    priv cpu: [SensorTime; 128] = [SensorTime {}; 128]
+    priv count: u32 = 0
+    priv luid: u64 = 0
+    priv kmt: u32 = 0
+    priv vendor: u32 = 0
+    priv capacity: i64 = -1
+    priv segments: u32 = 0
+    priv nodes: u32 = 0
+    priv running: [i64; 64] = [-1i64; 64]
+    priv ticks: i64 = 0
+    priv hz: i64 = 0
+    priv api: SensorVendor = SensorVendor {}
+}
+
+priv fn sensor_cpu_name() -> str needs { SensorHost } {
+    let buf = [0u8; 256]
+    let n = 256u32
+    if SensorHost.reg(0xffffffff80000002, c"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", c"ProcessorNameString", 2, 0, mut buf, mut n) != 0 || n < 2 { return "" }
+    let text = std.text.from_utf8_lossy(buf[..n.to_u64() - 1])
+    return text.trim().clone()
+}
+
+priv fn sensor_cpu(mut s: Sensors, mut out: Sensor) needs { SensorHost } {
+    let now = [SensorTime {}; 128]
+    let n = 0u32
+    for group in 0..SensorHost.groups() {
+        if n == 128 { break }
+        let which = group
+        let size = 0u32
+        // SystemProcessorPerformanceInformation, per Windows processor group.
+        if SensorHost.times(8, mut which, 2, mut now[n.to_u64()], (128 - n) * 48, mut size) < 0 {
+            s.count = 0
+            return
+        }
+        n += size / 48
+    }
+    sensor_cpu_delta(mut s, mut out, now, n)
+    sensor_clock(n, mut out)
+}
+
+priv fn sensor_cpu_delta(mut s: Sensors, mut out: Sensor, now: [SensorTime; 128], n: u32) {
+    out.core_count = n
+    let busy = 0u64
+    let total = 0u64
+    for i in 0..n.to_u64() {
+        let a = s.cpu[i]
+        let b = now[i]
+        s.cpu[i] = b
+        if s.count != n || b.kernel < a.kernel || b.user < a.user || b.idle < a.idle { continue }
+        let elapsed = (b.kernel - a.kernel) + (b.user - a.user)
+        let idle = b.idle - a.idle
+        if elapsed == 0 || idle > elapsed { continue }
+        busy += elapsed - idle
+        total += elapsed
+        out.cores[i] = (((elapsed - idle) * 100 + elapsed / 2) / elapsed).to_i16()
+    }
+    s.count = n
+    if total > 0 { out.cpu = 100.0 * busy.to_f64() / total.to_f64() }
+}
+
+priv fn sensor_clock(n: u32, mut out: Sensor) needs { SensorHost } {
+    let clocks = [SensorClock {}; 128]
+    if SensorHost.clocks(11, 0, 0, mut clocks, 3072) >= 0 {
+        let sum = 0u64
+        let valid = 0u64
+        for i in 0..n.to_u64() {
+            if clocks[i].current > 0 {
+                sum += clocks[i].current.to_u64()
+                valid += 1
+            }
+        }
+        if valid > 0 { out.cpu_mhz = sum.to_f64() / valid.to_f64() }
+    }
+}
+
+priv fn sensor_memory(pid: u32, mut out: Sensor) needs { SensorHost } {
+    let m = SensorRam {}
+    if SensorHost.ram(mut m) != 0 {
+        out.ram_total = m.total.to_i64()
+        out.ram = (m.total - m.available).to_i64()
+    }
+    if pid == 0 { return }
+    let h = SensorHost.process(0x1000, 0, pid)
+    if h != 0 {
+        let p = SensorProcess {}
+        if SensorHost.memory(h, mut p, 72) != 0 { out.working_set = p.working.to_i64() }
+        let _ = SensorHost.close(h)
+    }
+}
+
+priv fn sensor_nvidia(mut v: SensorVendor, handle: u32, device_id: u32) needs { SensorHost } {
+    let address = SensorAddress {}
+    if handle == 0 || SensorHost.address(handle, mut address) == 0 { return }
+    let dll = SensorHost.load(c"nvml.dll", 0, 0x800)
+    if dll == 0 { return }
+    v.dll = dll
+    let start = SensorHost.symbol(dll, c"nvmlInit_v2")
+    let stop = SensorHost.symbol(dll, c"nvmlShutdown")
+    let count = SensorHost.symbol(dll, c"nvmlDeviceGetCount_v2")
+    let device = SensorHost.symbol(dll, c"nvmlDeviceGetHandleByIndex_v2")
+    let id = SensorHost.symbol(dll, c"nvmlDeviceGetPciInfo_v3")
+    if start == 0 || stop == 0 || count == 0 || device == 0 || id == 0 { return }
+    if SensorHost.invoke(start) != 0 { return }
+    v.stop = stop
+    let n = 0u32
+    if SensorHost.nv_count(count, mut n) != 0 { return }
+    for i in 0..n {
+        let h = 0u64
+        let pci = SensorPci {}
+        if SensorHost.nv_device(device, i, mut h) != 0 { continue }
+        if SensorHost.nv_pci(id, h, mut pci) != 0 { continue }
+        if pci.domain != 0 || pci.bus != address.bus || pci.slot != address.slot || (pci.device_id >> 16) != device_id { continue }
+        if pci.address[15] != 48 + address.function.to_u8() { continue }
+        v.device = h
+        v.clock = SensorHost.symbol(dll, c"nvmlDeviceGetClockInfo")
+        v.temperature = SensorHost.symbol(dll, c"nvmlDeviceGetTemperature")
+        v.power = SensorHost.symbol(dll, c"nvmlDeviceGetPowerUsage")
+        v.utilization = SensorHost.symbol(dll, c"nvmlDeviceGetUtilizationRates")
+        return
+    }
+}
+
+priv fn sensor_nv_sample(v: SensorVendor, mut out: Sensor) needs { SensorHost } {
+    let value = 0u32
+    let usage = [0u32; 2]
+    if v.temperature != 0 && SensorHost.nv_read(v.temperature, v.device, 0, mut value) == 0 && value > 0 && value < 200 {
+        out.gpu_c = value.to_f64()
+    }
+    if v.clock != 0 {
+        if SensorHost.nv_read(v.clock, v.device, 0, mut value) == 0 && value > 0 { out.gpu_mhz = value.to_f64() }
+        if SensorHost.nv_read(v.clock, v.device, 2, mut value) == 0 && value > 0 { out.gpu_mem_mhz = value.to_f64() }
+    }
+    if v.power != 0 && SensorHost.nv_power(v.power, v.device, mut value) == 0 && value > 0 { out.gpu_w = value.to_f64() / 1000.0 }
+    if v.utilization != 0 && SensorHost.nv_load(v.utilization, v.device, mut usage) == 0 && usage[0] <= 100 {
+        out.gpu = usage[0].to_f64()
+    }
+}
+
+priv fn sensor_intel(mut v: SensorVendor, luid: u64) needs { SensorHost } {
+    let dll = SensorHost.load(c"ControlLib.dll", 0, 0x800)
+    if dll == 0 { return }
+    v.dll = dll
+    let start = SensorHost.symbol(dll, c"ctlInit")
+    let stop = SensorHost.symbol(dll, c"ctlClose")
+    let devices = SensorHost.symbol(dll, c"ctlEnumerateDevices")
+    let id = SensorHost.symbol(dll, c"ctlGetDeviceProperties")
+    let power = SensorHost.symbol(dll, c"ctlPowerTelemetryGet")
+    if start == 0 || stop == 0 || devices == 0 || id == 0 || power == 0 { return }
+    let args = SensorCtlInit {}
+    if SensorHost.ctl_init(start, mut args, mut v.context) != 0 { return }
+    v.stop = stop
+    let n = 0u32
+    if SensorHost.ctl_count(devices, v.context, mut n, 0) != 0 || n == 0 || n > 64 { return }
+    let list = [0u64; 64]
+    if SensorHost.ctl_devices(devices, v.context, mut n, mut list) != 0 || n > 64 { return }
+    for i in 0..n.to_u64() {
+        let key = 0u64
+        if SensorHost.intel_id(id, list[i], mut key) != 0 && key == luid {
+            v.device = list[i]
+            v.power = power
+            return
+        }
+    }
+}
+
+priv fn sensor_item(item: SensorItem, units: u32) -> f64 {
+    if item.supported != 0 && item.kind == 9 && item.units == units && item.value >= 0.0 { return item.value }
+    return -1.0
+}
+
+priv fn sensor_intel_sample(mut v: SensorVendor, mut out: Sensor) needs { SensorHost } {
+    let t = SensorTelemetry {}
+    if SensorHost.ctl_read(v.power, v.device, mut t) != 0 {
+        v.seconds = -1.0
+        return
+    }
+    let clock = sensor_item(t.gpu[3], 0)
+    let temp = sensor_item(t.gpu[4], 5)
+    let memory = sensor_item(t.memory[2], 0)
+    if clock > 0.0 { out.gpu_mhz = clock }
+    if memory > 0.0 { out.gpu_mem_mhz = memory }
+    if temp > 0.0 { out.gpu_c = temp }
+    let seconds = sensor_item(t.gpu[0], 7)
+    let joules = sensor_item(t.gpu[1], 6)
+    if v.seconds >= 0.0 && seconds > v.seconds && v.joules >= 0.0 && joules > v.joules {
+        out.gpu_w = (joules - v.joules) / (seconds - v.seconds)
+    }
+    v.seconds = seconds
+    v.joules = joules
+}
+
+priv fn sensor_amd(mut v: SensorVendor, device_id: u32) needs { SensorHost } {
+    let dll = SensorHost.load(c"amdadlx64.dll", 0, 0x800)
+    if dll == 0 { return }
+    v.dll = dll
+    let version = SensorHost.symbol(dll, c"ADLXQueryFullVersion")
+    let start = SensorHost.symbol(dll, c"ADLXInitialize")
+    let stop = SensorHost.symbol(dll, c"ADLXTerminate")
+    if version == 0 || start == 0 || stop == 0 { return }
+    let api = 0u64
+    let system = 0u64
+    if SensorHost.query(version, mut api) != 0 || SensorHost.initialize(start, api, mut system) != 0 { return }
+    v.stop = stop
+    let list = 0u64
+    if SensorHost.amd_list(system, mut list) != 0 { return }
+    let n = SensorHost.amd_size(list)
+    let matches = 0u32
+    for i in 0..n {
+        let device = 0u64
+        let id = 0u32
+        if SensorHost.amd_at(list, i, mut device) != 0 { continue }
+        if SensorHost.amd_id(device, mut id) != 0 && id == device_id {
+            matches += 1
+            if matches == 1 {
+                v.device = device
+                continue
+            }
+        }
+        SensorHost.amd_release(device)
+    }
+    SensorHost.amd_release(list)
+    // A PCI device ID cannot distinguish two boards of the same model.
+    if matches > 0 && (matches != 1 || SensorHost.amd_service(system, mut v.service) != 0) {
+        SensorHost.amd_release(v.device)
+        v.device = 0
+    }
+    if v.device == 0 { return }
+    let support = 0u64
+    if SensorHost.amd_support(v.service, v.device, mut support) != 0 { return }
+    for slot in 4u32..10u32 {
+        let value = 0u8
+        if SensorHost.amd_supported(support, slot - 1, mut value) == 0 {
+            v.supported[slot.to_u64()] = value
+        }
+    }
+    SensorHost.amd_release(support)
+}
+
+priv fn sensor_amd_sample(v: SensorVendor, mut out: Sensor) needs { SensorHost } {
+    let m = 0u64
+    if SensorHost.amd_current(v.service, v.device, mut m) != 0 { return }
+    let value = 0.0
+    let clock = 0i32
+    if v.supported[4] != 0 && SensorHost.amd_double(m, 4, mut value) == 0 && value >= 0.0 && value <= 100.0 { out.gpu = value }
+    if v.supported[5] != 0 && SensorHost.amd_int(m, 5, mut clock) == 0 && clock > 0 { out.gpu_mhz = clock.to_f64() }
+    if v.supported[6] != 0 && SensorHost.amd_int(m, 6, mut clock) == 0 && clock > 0 { out.gpu_mem_mhz = clock.to_f64() }
+    if v.supported[7] != 0 && SensorHost.amd_double(m, 7, mut value) == 0 && value > 0.0 { out.gpu_c = value }
+    if v.supported[9] != 0 && SensorHost.amd_double(m, 9, mut value) == 0 && value > 0.0 { out.gpu_w = value }
+    SensorHost.amd_release(m)
+}
+
+priv fn sensor_attach(mut s: Sensors, a: SensorAdapter) needs { SensorHost } {
+    let buf = [0u8; 512]
+    let n = SensorHost.utf8(65001, 0, a.name, -1, mut buf, 512, 0, 0)
+    if n > 1 { s.hardware.gpu = std.text.from_utf8_lossy(buf[..n.to_u64() - 1]) }
+    s.luid = a.luid
+    s.capacity = a.dedicated.to_i64()
+    s.vendor = a.vendor
+    let k = SensorKmt { luid: a.luid }
+    if SensorHost.open_kmt(mut k) >= 0 {
+        s.kmt = k.handle
+        let ver = SensorHost.driver(k.handle)
+        if ver != 0 {
+            s.hardware.driver = "${ver >> 48}.${(ver >> 32) & 65535}.${(ver >> 16) & 65535}.${ver & 65535}"
+        }
+    }
+    let nodes = 0u32
+    let segments = 0u32
+    if SensorHost.counts(a.luid, mut nodes, mut segments) != 0 {
+        s.nodes = std.num.min(nodes, 64)
+        s.segments = segments
+        let _ = SensorHost.rate(mut s.hz)
+    }
+    if a.vendor == 0x10de {
+        s.hardware.vendor = "NVIDIA"
+        sensor_nvidia(mut s.api, s.kmt, a.device)
+    } else if a.vendor == 0x8086 {
+        s.hardware.vendor = "Intel"
+        sensor_intel(mut s.api, a.luid)
+    } else if a.vendor == 0x1002 {
+        s.hardware.vendor = "AMD"
+        sensor_amd(mut s.api, a.device)
+    }
+}
+
+// WDDM reports total resident bytes per segment, unlike DXGI's process usage.
+priv fn sensor_vram(s: Sensors, mut out: Sensor) needs { SensorHost } {
+    if s.segments == 0 { return }
+    let dedicated = 0i64
+    let shared = 0i64
+    for i in 0..s.segments {
+        let aperture = 0u32
+        let bytes = SensorHost.segment(s.luid, i, mut aperture)
+        if bytes < 0 { return }
+        if aperture == 0 { dedicated += bytes } else { shared += bytes }
+    }
+    out.vram = dedicated
+    out.shared = shared
+}
+
+// RunningTime is in 100 ns units. Concurrent nodes overlap; use the busiest.
+priv fn sensor_engines(mut s: Sensors, mut out: Sensor) needs { SensorHost } {
+    let ticks = 0i64
+    if s.hz <= 0 || SensorHost.counter(mut ticks) == 0 {
+        s.ticks = 0
+        return
+    }
+    let peak = -1i64
+    for i in 0..s.nodes.to_u64() {
+        let before = s.running[i]
+        let now = SensorHost.node(s.luid, i.to_u32())
+        s.running[i] = now
+        if now >= before && before >= 0 { peak = std.num.max(peak, now - before) }
+    }
+    if out.gpu < 0.0 && peak >= 0 && s.ticks > 0 && ticks > s.ticks {
+        let pct = peak.to_f64() * s.hz.to_f64() / (ticks - s.ticks).to_f64() / 100000.0
+        out.gpu = if pct > 100.0 { 100.0 } else { pct }
+    }
+    s.ticks = ticks
+}
+
+priv fn sensor_gpu(mut s: Sensors, mut out: Sensor) needs { SensorHost } {
+    out.vram_total = s.capacity
+    sensor_vram(s, mut out)
+    if s.api.device != 0 {
+        if s.vendor == 0x10de { sensor_nv_sample(s.api, mut out) }
+        if s.vendor == 0x8086 { sensor_intel_sample(mut s.api, mut out) }
+        if s.vendor == 0x1002 { sensor_amd_sample(s.api, mut out) }
+    }
+    // Keep engine baselines current so a failed vendor query can fall back immediately.
+    sensor_engines(mut s, mut out)
+    if s.kmt == 0 { return }
+    if out.gpu_mhz < 0.0 {
+        let hz = SensorHost.frequency(s.kmt)
+        if hz > 0 { out.gpu_mhz = hz.to_f64() / 1000000.0 }
+    }
+    if out.gpu_mem_mhz < 0.0 || out.gpu_c < 0.0 {
+        let memory = 0u64
+        let temp = 0u32
+        if SensorHost.perf(s.kmt, mut memory, mut temp) != 0 {
+            if out.gpu_mem_mhz < 0.0 && memory > 0 { out.gpu_mem_mhz = memory.to_f64() / 1000000.0 }
+            if out.gpu_c < 0.0 && temp > 0 && temp < 2000 { out.gpu_c = temp.to_f64() / 10.0 }
+        }
+    }
+}
+
+pub fn sensors_open() -> Sensors needs { SensorHost } {
+    let s = Sensors {}
+    s.hardware.cpu = sensor_cpu_name()
+    let f = SensorHost.factory()
+    if f != 0 {
+        let i = 0u32
+        loop {
+            let a = SensorAdapter {}
+            let status = SensorHost.adapter(f, i, mut a)
+            if status < 0 { break }
+            if status > 0 && (a.flags & 3) == 0 {
+                sensor_attach(mut s, a)
+                break
+            }
+            i += 1
+        }
+        SensorHost.release_factory(f)
+    }
+    let initial = Sensor {}
+    sensor_cpu(mut s, mut initial)
+    sensor_engines(mut s, mut initial)
+    if s.vendor == 0x8086 && s.api.device != 0 { sensor_intel_sample(mut s.api, mut initial) }
+    return move s
+}
+
+pub fn sensors_info(s: Sensors) -> Hardware needs { SensorHost } {
+    return Hardware { cpu: s.hardware.cpu.clone(), gpu: s.hardware.gpu.clone(), vendor: s.hardware.vendor.clone(), driver: s.hardware.driver.clone() }
+}
+
+pub fn sensors_sample(mut s: Sensors, pid: u32, at_us: u64) -> Sensor needs { SensorHost } {
+    let out = Sensor { at_us: at_us }
+    sensor_cpu(mut s, mut out)
+    sensor_memory(pid, mut out)
+    sensor_gpu(mut s, mut out)
+    return out
+}
+
+pub fn sensors_close(move s: Sensors) needs { SensorHost } {
+    if s.kmt != 0 { let _ = SensorHost.close_kmt(SensorClose { handle: s.kmt }) }
+    if s.vendor == 0x1002 {
+        if s.api.device != 0 { SensorHost.amd_release(s.api.device) }
+        if s.api.service != 0 { SensorHost.amd_release(s.api.service) }
+    }
+    if s.api.stop != 0 {
+        if s.vendor == 0x8086 { let _ = SensorHost.shutdown(s.api.stop, s.api.context) }
+        else { let _ = SensorHost.invoke(s.api.stop) }
+    }
+    if s.api.dll != 0 { let _ = SensorHost.free(s.api.dll) }
+}

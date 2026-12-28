@@ -1,0 +1,415 @@
+namespace redline
+
+// Sql is shareable across workers; each connection has exactly one owner/thread.
+// Always close a successful open. No statement or borrowed sample outlives a call.
+pub struct Db {
+    ok: bool = false
+    priv handle: u64 = 0
+    priv failure: str = ""
+}
+
+pub shareable extern service Sql {
+    priv fn open(@ptr path: [u8], mut handle: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    priv fn close(handle: u64) -> i32 = "sqlite3_close_v2";
+    priv fn timeout(handle: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    priv fn exec(handle: u64, sql: std.ffi.CStr, callback: u64, data: u64, err: u64) -> i32 = "sqlite3_exec";
+    priv fn prepare(handle: u64, sql: std.ffi.CStr, n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    priv fn step(stmt: u64) -> i32 = "sqlite3_step";
+    priv fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    priv fn changes(handle: u64) -> i32 = "sqlite3_changes";
+    priv fn rowid(handle: u64) -> i64 = "sqlite3_last_insert_rowid";
+    priv fn error(handle: u64) -> u64 = "sqlite3_errmsg";
+    priv fn code(handle: u64) -> i32 = "sqlite3_errcode";
+    priv fn length(text: u64) -> i32 = "lstrlenA";
+    priv fn integer(stmt: u64, pos: i32, x: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn real(stmt: u64, pos: i32, x: f64) -> i32 = "sqlite3_bind_double";
+    priv fn text(stmt: u64, pos: i32, @ptr x: [u8], n: i32, release: i64) -> i32 = "sqlite3_bind_text";
+    priv fn frames(stmt: u64, pos: i32, @ptr x: [Frame], n: i32, release: i64) -> i32 = "sqlite3_bind_blob";
+    priv fn sensor(stmt: u64, pos: i32, x: Sensor, n: u64, release: i64) -> i32 = "sqlite3_bind_blob64";
+    priv fn number(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64";
+    priv fn decimal(stmt: u64, col: i32) -> f64 = "sqlite3_column_double";
+    priv fn string(stmt: u64, col: i32) -> u64 = "sqlite3_column_text";
+    priv fn size(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn blob(stmt: u64, col: i32) -> u64 = "sqlite3_column_blob";
+    priv fn copy_text(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn copy_frames(@ptr mut dst: [Frame], src: u64, n: u64) -> u64 = "memmove";
+    priv fn copy_sensor(mut dst: Sensor, src: u64, n: u64) = "RtlMoveMemory";
+}
+
+priv const SQL_ROW: i32 = 100
+priv const SQL_DONE: i32 = 101
+
+priv fn sql_copy(ptr: u64, n: u64) -> str needs { Sql } {
+    if ptr == 0 || n == 0 { return "" }
+    let b = std.bytes.Bytes.zeroed(n)
+    let _ = Sql.copy_text(mut b.slice_mut(0, n), ptr, n)
+    std.bytes.Bytes.into_str(move b) ?? "Invalid UTF-8"
+}
+
+priv fn sql_message(handle: u64) -> str needs { Sql } {
+    if handle == 0 { return "Cannot allocate database connection" }
+    let p = Sql.error(handle)
+    sql_copy(p, Sql.length(p).to_u64())
+}
+
+// Diagnostic for open or the most recent SQLite call, not a sticky error.
+// Check write results even when this is empty (zero affected rows, rollback).
+pub fn db_error(db: Db) -> str needs { Sql } {
+    if !db.ok { return db.failure.clone() }
+    if Sql.code(db.handle) == 0 { return "" }
+    sql_message(db.handle)
+}
+
+priv fn sql_exec(db: Db, query: std.ffi.CStr) -> bool needs { Sql } {
+    db.ok && Sql.exec(db.handle, query, 0, 0, 0) == 0
+}
+
+priv fn sql_prepare(db: Db, query: std.ffi.CStr) -> u64 needs { Sql } {
+    let s = 0u64
+    if !db.ok || Sql.prepare(db.handle, query, -1, mut s, 0) != 0 { return 0 }
+    s
+}
+
+priv fn sql_drop(s: u64) needs { Sql } { let _ = Sql.finalize(s) }
+
+priv fn sql_text(s: u64, col: i32) -> str needs { Sql } {
+    let p = Sql.string(s, col)
+    sql_copy(p, Sql.size(s, col).to_u64())
+}
+
+priv fn sql_bind(s: u64, pos: i32, text: str) -> bool needs { Sql } {
+    if text.len() == 0 { return Sql.text(s, pos, b" ", 0, -1) == 0 }
+    text.len() <= 2147483647 && Sql.text(s, pos, text, text.len().to_i32(), -1) == 0
+}
+
+pub fn db_close(move db: Db) needs { Sql } {
+    if db.ok { let _ = Sql.close(db.handle) }
+}
+// Version 1: little-endian Windows x64 Frame[1..128] and Sensor payloads.
+// Do not change those C layouts without a migration. No trailing struct padding
+// is persisted. Time offsets, counts and indices fit signed SQLite INTEGER.
+// parent is historical, deliberately not a cascading FK. IDs are never reused.
+priv fn sql_setup(db: Db) -> bool needs { Sql } {
+    if Sql.timeout(db.handle, 1500) != 0 { return false }
+    if !sql_exec(db, c"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=512;") { return false }
+    let s = sql_prepare(db, c"PRAGMA user_version")
+    if s == 0 { return false }
+    let version = if Sql.step(s) == SQL_ROW { Sql.number(s, 0) } else { -1i64 }
+    sql_drop(s)
+    if version != 0 { return version == 1 }
+    sql_exec(db, c"BEGIN IMMEDIATE") &&
+        sql_exec(db, c"CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER NOT NULL,benchmark INTEGER NOT NULL,game TEXT NOT NULL,started INTEGER NOT NULL,duration_us INTEGER NOT NULL,interrupted INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,cpu TEXT NOT NULL,gpu TEXT NOT NULL,driver TEXT NOT NULL,vendor TEXT NOT NULL,count INTEGER NOT NULL,elapsed_us INTEGER NOT NULL,gaps INTEGER NOT NULL,lost INTEGER NOT NULL,stutters INTEGER NOT NULL,avg REAL NOT NULL,low1 REAL NOT NULL,low01 REAL NOT NULL,median REAL NOT NULL,p95 REAL NOT NULL,p99 REAL NOT NULL,p999 REAL NOT NULL,worst REAL NOT NULL,jitter REAL NOT NULL,finished INTEGER NOT NULL DEFAULT 0,frames INTEGER NOT NULL DEFAULT 0,origin_us INTEGER NOT NULL DEFAULT 0)") &&
+        sql_exec(db, c"CREATE INDEX IF NOT EXISTS latest ON runs(started,id); CREATE INDEX IF NOT EXISTS by_game ON runs(game,started,id); CREATE INDEX IF NOT EXISTS by_kind ON runs(benchmark,started,id); CREATE INDEX IF NOT EXISTS active ON runs(finished) WHERE finished=0") &&
+        sql_exec(db, c"CREATE TABLE IF NOT EXISTS chunks(run INTEGER REFERENCES runs ON DELETE CASCADE,first INTEGER,data BLOB NOT NULL,PRIMARY KEY(run,first)) WITHOUT ROWID") &&
+        sql_exec(db, c"CREATE TABLE IF NOT EXISTS sensors(run INTEGER NOT NULL REFERENCES runs ON DELETE CASCADE,at INTEGER NOT NULL,data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS readings ON sensors(run,at)") &&
+        sql_exec(db, c"CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID; PRAGMA user_version=1; COMMIT")
+}
+
+pub fn db_open(path: str) -> Db needs { Sql } {
+    if path.len() == 0 { return Db { failure: "Missing database path" } }
+    let name = Vec.with_capacity<u8>(path.len() + 1)
+    for byte in std.bytes.of_str(path) {
+        if byte == 0 { return Db { failure: "NUL in database path" } }
+        name.push(byte)
+    }
+    name.push(0)
+    let handle = 0u64
+    let rc = Sql.open(name, mut handle, 6, 0)
+    let db = Db { handle, ok: handle != 0 }
+    if rc == 0 && sql_setup(db) { return db }
+    let message = if handle != 0 && Sql.code(handle) == 0 { "Unsupported Redline database version" } else { sql_message(handle) }
+    db_close(move db)
+    Db { failure: move message }
+}
+
+// Call once before starting capture, never when attaching a second reader.
+// The last committed batch already contains partial counters. Do not invent
+// missing tail samples, lows or a gap duration after an unclean shutdown.
+pub fn db_recover(db: Db) -> bool needs { Sql } {
+    sql_exec(db, c"UPDATE runs SET interrupted=1,finished=1 WHERE finished=0")
+}
+
+pub fn db_get(db: Db, key: str) -> str needs { Sql } {
+    let s = sql_prepare(db, c"SELECT value FROM preferences WHERE key=?")
+    if s == 0 { return "" }
+    defer sql_drop(s)
+    if sql_bind(s, 1, key) && Sql.step(s) == SQL_ROW { return sql_text(s, 0) }
+    ""
+}
+
+pub fn db_put(db: Db, key: str, value: str) -> bool needs { Sql } {
+    let s = sql_prepare(db, c"INSERT OR REPLACE INTO preferences VALUES(?,?)")
+    if s == 0 { return false }
+    defer sql_drop(s)
+    sql_bind(s, 1, key) && sql_bind(s, 2, value) && Sql.step(s) == SQL_DONE
+}
+
+priv fn sql_run(s: u64, run: Run) -> bool needs { Sql } {
+    Sql.integer(s, 1, run.parent) == 0 &&
+    Sql.integer(s, 2, if run.benchmark { 1 } else { 0 }) == 0 &&
+    sql_bind(s, 3, run.game) &&
+    Sql.integer(s, 4, run.started) == 0 &&
+    Sql.integer(s, 5, run.duration_us.to_i64()) == 0 &&
+    Sql.integer(s, 6, if run.interrupted { 1 } else { 0 }) == 0 &&
+    Sql.integer(s, 7, run.width.to_i64()) == 0 &&
+    Sql.integer(s, 8, run.height.to_i64()) == 0 &&
+    sql_bind(s, 9, run.hardware.cpu) &&
+    sql_bind(s, 10, run.hardware.gpu) &&
+    sql_bind(s, 11, run.hardware.driver) &&
+    sql_bind(s, 12, run.hardware.vendor) &&
+    Sql.integer(s, 13, run.stats.count.to_i64()) == 0 &&
+    Sql.integer(s, 14, run.stats.elapsed_us.to_i64()) == 0 &&
+    Sql.integer(s, 15, run.stats.gaps.to_i64()) == 0 &&
+    Sql.integer(s, 16, run.stats.lost.to_i64()) == 0 &&
+    Sql.integer(s, 17, run.stats.stutters.to_i64()) == 0 &&
+    Sql.real(s, 18, run.stats.avg) == 0 &&
+    Sql.real(s, 19, run.stats.low1) == 0 &&
+    Sql.real(s, 20, run.stats.low01) == 0 &&
+    Sql.real(s, 21, run.stats.median) == 0 &&
+    Sql.real(s, 22, run.stats.p95) == 0 &&
+    Sql.real(s, 23, run.stats.p99) == 0 &&
+    Sql.real(s, 24, run.stats.p999) == 0 &&
+    Sql.real(s, 25, run.stats.worst) == 0 &&
+    Sql.real(s, 26, run.stats.jitter) == 0
+}
+
+pub fn db_start(db: Db, run: Run) -> i64 needs { Sql } {
+    let s = sql_prepare(db, c"INSERT INTO runs(parent,benchmark,game,started,duration_us,interrupted,width,height,cpu,gpu,driver,vendor,count,elapsed_us,gaps,lost,stutters,avg,low1,low01,median,p95,p99,p999,worst,jitter,origin_us) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    if s == 0 { return 0 }
+    defer sql_drop(s)
+    if sql_run(s, run) && Sql.integer(s, 27, run.origin_us.to_i64()) == 0 && Sql.step(s) == SQL_DONE { return Sql.rowid(db.handle) }
+    0
+}
+
+pub fn db_finish(db: Db, run: Run) -> bool needs { Sql } {
+    let s = sql_prepare(db, c"UPDATE runs SET parent=?,benchmark=?,game=?,started=?,duration_us=?,interrupted=?,width=?,height=?,cpu=?,gpu=?,driver=?,vendor=?,count=?,elapsed_us=?,gaps=?,lost=?,stutters=?,avg=?,low1=?,low01=?,median=?,p95=?,p99=?,p999=?,worst=?,jitter=?,finished=1 WHERE id=? AND finished=0")
+    if s == 0 { return false }
+    defer sql_drop(s)
+    sql_run(s, run) && Sql.integer(s, 27, run.id) == 0 && Sql.step(s) == SQL_DONE && Sql.changes(db.handle) == 1
+}
+
+priv fn sql_read_run(s: u64) -> Run needs { Sql } {
+    Run {
+        id: Sql.number(s, 0),
+        parent: Sql.number(s, 1),
+        benchmark: Sql.number(s, 2) != 0,
+        game: sql_text(s, 3),
+        started: Sql.number(s, 4),
+        origin_us: Sql.number(s, 29).to_u64(),
+        duration_us: Sql.number(s, 5).to_u64(),
+        interrupted: Sql.number(s, 6) != 0,
+        width: Sql.number(s, 7).to_u32(),
+        height: Sql.number(s, 8).to_u32(),
+        hardware: Hardware {
+            cpu: sql_text(s, 9),
+            gpu: sql_text(s, 10),
+            driver: sql_text(s, 11),
+            vendor: sql_text(s, 12)
+        },
+        stats: Summary {
+            count: Sql.number(s, 13).to_u64(),
+            elapsed_us: Sql.number(s, 14).to_u64(),
+            gaps: Sql.number(s, 15).to_u64(),
+            lost: Sql.number(s, 16).to_u64(),
+            stutters: Sql.number(s, 17).to_u64(),
+            avg: Sql.decimal(s, 18),
+            low1: Sql.decimal(s, 19),
+            low01: Sql.decimal(s, 20),
+            median: Sql.decimal(s, 21),
+            p95: Sql.decimal(s, 22),
+            p99: Sql.decimal(s, 23),
+            p999: Sql.decimal(s, 24),
+            worst: Sql.decimal(s, 25),
+            jitter: Sql.decimal(s, 26)
+        }
+    }
+}
+
+// Kind 0: both, 1: sessions, 2: benchmarks. Empty game matches every game.
+// Keep simple indexed predicates for each case; id breaks same-second ties.
+priv fn db_list(db: Db, game: str, kind: u32, offset: u64, limit: u64) -> Vec<Run> needs { Sql } {
+    let rows: Vec<Run> = []
+    if kind > 2 || limit == 0 || offset > std.i64.MAX.to_u64() { return rows }
+    let query = if game == "" {
+        if kind == 0 { c"SELECT * FROM runs ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+        else { c"SELECT * FROM runs WHERE benchmark=?3 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+    } else {
+        if kind == 0 { c"SELECT * FROM runs WHERE game=?4 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+        else { c"SELECT * FROM runs WHERE game=?4 AND benchmark=?3 ORDER BY started DESC,id DESC LIMIT ?1 OFFSET ?2" }
+    }
+    let s = sql_prepare(db, query)
+    if s == 0 { return rows }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, limit.to_i64()) != 0 || Sql.integer(s, 2, offset.to_i64()) != 0 ||
+        (kind != 0 && Sql.integer(s, 3, kind.to_i64() - 1) != 0) || (game != "" && !sql_bind(s, 4, game)) { return rows }
+    let rc = Sql.step(s)
+    while rc == SQL_ROW {
+        rows.push(sql_read_run(s))
+        rc = Sql.step(s)
+    }
+    if rc != SQL_DONE { return [] }
+    rows
+}
+
+priv fn sql_change(db: Db, query: std.ffi.CStr, value: i64) -> bool needs { Sql } {
+    let s = sql_prepare(db, query)
+    if s == 0 { return false }
+    defer sql_drop(s)
+    Sql.integer(s, 1, value) == 0 && Sql.step(s) == SQL_DONE
+}
+
+pub fn db_delete(db: Db, id: i64) -> bool needs { Sql } {
+    sql_change(db, c"DELETE FROM runs WHERE id=?", id) && Sql.changes(db.handle) == 1
+}
+
+// Retention applies independently to both kinds, never to preferences.
+priv fn db_prune(db: Db, before: i64) -> bool needs { Sql } {
+    sql_change(db, c"DELETE FROM runs WHERE started<?", before)
+}
+
+priv fn db_clear(db: Db) -> bool needs { Sql } { sql_exec(db, c"DELETE FROM runs") }
+
+// The raw frame index includes gap markers; Summary.count excludes them.
+priv fn sql_count(db: Db, id: i64, active: bool) -> i64 needs { Sql } {
+    let s = sql_prepare(db, if active { c"SELECT frames FROM runs WHERE id=? AND finished=0" } else { c"SELECT frames FROM runs WHERE id=?" })
+    if s == 0 { return -1 }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 || Sql.step(s) != SQL_ROW { return -1 }
+    Sql.number(s, 0)
+}
+
+pub fn db_frame_count(db: Db, id: i64) -> u64 needs { Sql } {
+    std.num.max(sql_count(db, id, false), 0).to_u64()
+}
+
+priv fn sql_frames(db: Db, id: i64, first: i64, frames: [Frame]) -> bool needs { Sql } {
+    if frames.len() == 0 { return true }
+    let s = sql_prepare(db, c"INSERT INTO chunks VALUES(?,?,?)")
+    if s == 0 { return false }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 { return false }
+    let i = 0u64
+    while i < frames.len() {
+        let end = std.num.min(i + 128, frames.len())
+        let bytes = (end - i) * std.mem.size_of<Frame>()
+        // SQLITE_STATIC: the caller owns the slice until after finalize.
+        if Sql.integer(s, 2, first + i.to_i64()) != 0 || Sql.frames(s, 3, frames[i..end], bytes.to_i32(), 0) != 0 ||
+            Sql.step(s) != SQL_DONE || Sql.reset(s) != 0 { return false }
+        i = end
+    }
+    true
+}
+
+// Sensor ends with two-byte core readings; exclude four bytes of ABI padding.
+priv fn sql_sensors(db: Db, id: i64, sensors: [Sensor]) -> bool needs { Sql } {
+    if sensors.len() == 0 { return true }
+    let s = sql_prepare(db, c"INSERT INTO sensors VALUES(?,?,?)")
+    if s == 0 { return false }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 { return false }
+    for x in sensors {
+        if Sql.integer(s, 2, x.at_us.to_i64()) != 0 || Sql.sensor(s, 3, x, std.mem.size_of<Sensor>() - 4, -1) != 0 ||
+            Sql.step(s) != SQL_DONE || Sql.reset(s) != 0 { return false }
+    }
+    true
+}
+
+// Track only additive statistics here. The caller supplies exact final order
+// statistics on finish; input already carries quality and stutter markers.
+priv fn sql_progress(db: Db, id: i64, frames: [Frame], sensors: [Sensor]) -> bool needs { Sql } {
+    let partial = Summary {}
+    let last = 0u64
+    for x in frames {
+        last = std.num.max(last, x.at_us)
+        if (x.flags & (GAP | LOST)) != 0 || x.dt_us == 0 {
+            partial.gaps += 1
+            if (x.flags & LOST) != 0 { partial.lost += 1 }
+        } else {
+            if x.dt_us > std.i64.MAX.to_u64() - partial.elapsed_us { return false }
+            partial.elapsed_us += x.dt_us
+            partial.count += 1
+            if (x.flags & STUTTER) != 0 { partial.stutters += 1 }
+        }
+    }
+    for x in sensors { last = std.num.max(last, x.at_us) }
+    if last > std.i64.MAX.to_u64() { return false }
+    let s = sql_prepare(db, c"UPDATE runs SET frames=frames+?1,duration_us=max(duration_us,?2),count=count+?3,elapsed_us=elapsed_us+?4,gaps=gaps+?5,lost=lost+?6,stutters=stutters+?7,avg=coalesce(1000000.0*(count+?3)/(elapsed_us+?4),0) WHERE id=?8")
+    if s == 0 { return false }
+    defer sql_drop(s)
+    Sql.integer(s, 1, frames.len().to_i64()) == 0 && Sql.integer(s, 2, last.to_i64()) == 0 &&
+    Sql.integer(s, 3, partial.count.to_i64()) == 0 && Sql.integer(s, 4, partial.elapsed_us.to_i64()) == 0 &&
+    Sql.integer(s, 5, partial.gaps.to_i64()) == 0 && Sql.integer(s, 6, partial.lost.to_i64()) == 0 &&
+    Sql.integer(s, 7, partial.stutters.to_i64()) == 0 && Sql.integer(s, 8, id) == 0 && Sql.step(s) == SQL_DONE
+}
+
+pub fn db_append(db: Db, id: i64, frames: [Frame], sensors: [Sensor]) -> bool needs { Sql } {
+    if frames.len() == 0 && sensors.len() == 0 { return sql_count(db, id, true) >= 0 }
+    if !sql_exec(db, c"BEGIN IMMEDIATE") { return false }
+    let first = sql_count(db, id, true)
+    if first >= 0 && sql_frames(db, id, first, frames) && sql_sensors(db, id, sensors) &&
+        sql_progress(db, id, frames, sensors) && sql_exec(db, c"COMMIT") { return true }
+    let _ = sql_exec(db, c"ROLLBACK")
+    false
+}
+
+// Seek directly to the one possible overlapping chunk plus following blocks.
+// Read count and samples in one snapshot. Empty on invalid or truncated pages.
+pub fn db_frames(db: Db, id: i64, start: u64, limit: u64) -> Vec<Frame> needs { Sql } {
+    if limit == 0 || start >= std.i64.MAX.to_u64() { return [] }
+    let end = start + std.num.min(limit, std.i64.MAX.to_u64() - start)
+    let s = sql_prepare(db, c"SELECT frames,first,data FROM runs JOIN chunks ON run=id WHERE id=? AND first>=? AND first<? ORDER BY first")
+    if s == 0 { return [] }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 || Sql.integer(s, 2, start.to_i64() - 127) != 0 || Sql.integer(s, 3, end.to_i64()) != 0 { return [] }
+    let out: Vec<Frame> = []
+    let copied = 0u64
+    let stride = std.mem.size_of<Frame>()
+    let rc = SQL_ROW
+    while rc == SQL_ROW {
+        rc = Sql.step(s)
+        if rc != SQL_ROW { break }
+        let first = Sql.number(s, 1).to_u64()
+        let n = Sql.size(s, 2).to_u64()
+        if first > start + copied || n == 0 || n > 128 * stride || n % stride != 0 { return [] }
+        let skip = start + copied - first
+        if skip >= n / stride { continue }
+        if copied == 0 {
+            let total = std.num.max(Sql.number(s, 0), 0).to_u64()
+            if total <= start { return [] }
+            out = Vec.filled(std.num.min(limit, total - start), Frame {})
+        }
+        let take = std.num.min(out.len() - copied, n / stride - skip)
+        let ptr = Sql.blob(s, 2)
+        if ptr == 0 { return [] }
+        let _ = Sql.copy_frames(mut out.slice_mut(copied, copied + take), ptr + skip * stride, take * stride)
+        copied += take
+    }
+    if rc != SQL_DONE || copied != out.len() { return [] }
+    out
+}
+
+// Inclusive microsecond bounds. Equal timestamps preserve insertion order.
+pub fn db_sensors(db: Db, id: i64, from_us: u64, to_us: u64) -> Vec<Sensor> needs { Sql } {
+    if from_us > to_us || from_us > std.i64.MAX.to_u64() { return [] }
+    let s = sql_prepare(db, c"SELECT data FROM sensors WHERE run=? AND at BETWEEN ? AND ? ORDER BY at,rowid")
+    if s == 0 { return [] }
+    defer sql_drop(s)
+    if Sql.integer(s, 1, id) != 0 || Sql.integer(s, 2, from_us.to_i64()) != 0 ||
+        Sql.integer(s, 3, std.num.min(to_us, std.i64.MAX.to_u64()).to_i64()) != 0 { return [] }
+    let rows: Vec<Sensor> = []
+    let bytes = std.mem.size_of<Sensor>() - 4
+    let rc = SQL_ROW
+    while rc == SQL_ROW {
+        rc = Sql.step(s)
+        if rc != SQL_ROW { break }
+        let p = Sql.blob(s, 0)
+        if p == 0 || Sql.size(s, 0).to_u64() != bytes { return [] }
+        let x = Sensor {}
+        Sql.copy_sensor(mut x, p, bytes)
+        if x.core_count > 128 { return [] }
+        rows.push(x)
+    }
+    if rc != SQL_DONE { return [] }
+    rows
+}

@@ -1,0 +1,789 @@
+namespace redline
+
+priv const PAGE_RUNS: u64 = 12
+priv const PAGE_FRAMES: u64 = 1024
+priv const MAX_LIVE_SENSORS: u64 = 600
+
+struct Controller {
+    desk: Desk = Desk {}
+    db: Db = Db {}
+    layer: Layer = Layer {}
+    hz: u64 = 1000000
+    generation: u64 = 1
+    dash_open: bool = false
+    quit: bool = false
+    ui_dirty: bool = true
+    overlay_dirty: bool = true
+    last_sensor_at: u64 = 0
+    last_text_paint: u64 = 0
+    last_graph_paint: u64 = 0
+    last_game_check: u64 = 0
+    cached_overlay: OverlayContent = OverlayContent {}
+    probe_active: bool = false
+    probe_pid: u32 = 0
+    probe_gen: u64 = 0
+    cap_visible: bool = false
+    cap_graph: bool = false
+    cap_history: bool = true
+    cap_w: u32 = 0
+    cap_h: u32 = 0
+    layer_warned: bool = false
+}
+
+priv fn active_has_graph(style: Profile) -> bool {
+    let k = std.num.min(4u64, if style.preset > 0 { style.preset.to_u64() - 1 } else { 0 })
+    let row = style.layouts[k]
+    layout_find(row, 4) < row.count
+}
+
+priv fn ctrl_load_profile(mut c: Controller, game_name: str) needs { Sql } {
+    let raw = if c.db.ok && game_name.len > 0 { db_get(c.db, prefs_key(game_name)) } else { "" }
+    c.desk.overridden = raw.len > 0
+    c.desk.style = if raw.len > 0 { profile_load(raw, c.desk.global) } else { c.desk.global }
+    if !c.desk.edited {
+        c.desk.preview = if c.desk.edit_name.len == 0 { c.desk.global } else if c.desk.edit_name == game_name { c.desk.style } else {
+            let eraw = if c.db.ok { db_get(c.db, prefs_key(c.desk.edit_name)) } else { "" }
+            if eraw.len > 0 { profile_load(eraw, c.desk.global) } else { c.desk.global }
+        }
+    }
+    c.overlay_dirty = true
+}
+
+priv fn ctrl_save_prefs(mut c: Controller) needs { Sql } {
+    if !c.db.ok { return }
+    if !db_put(c.db, "prefs", prefs_save(c.desk.prefs)) {
+        c.desk.db_error = db_error(c.db)
+        c.ui_dirty = true
+    }
+}
+
+priv fn ctrl_save_profile(mut c: Controller, name: str, p: Profile) needs { Sql } {
+    if !c.db.ok { return }
+    if !db_put(c.db, prefs_key(name), profile_save(p)) {
+        c.desk.db_error = db_error(c.db)
+        c.ui_dirty = true
+    }
+}
+
+priv fn ctrl_refresh_lists(mut c: Controller) needs { Sql } {
+    if !c.db.ok {
+        c.desk.library.rows.clear()
+        c.desk.library.games.clear()
+        c.desk.library.recent.clear()
+        return
+    }
+    let kind = if c.desk.page == BENCHES { 2u32 } else { 0u32 }
+    c.desk.library.games = report_games(c.db, kind, 0, 64)
+    c.desk.library.rows = report_list(c.db, c.desk.library.filter, kind, c.desk.library.offset, PAGE_RUNS)
+    c.desk.library.recent = report_list(c.db, "", 0, 0, 10)
+    c.ui_dirty = true
+}
+
+priv fn ctrl_load_trace_page(mut c: Controller, run: Run, offset: u64) needs { Sql } {
+    if !c.db.ok || run.id <= 0 { return }
+    let total = db_frame_count(c.db, run.id)
+    let clamped_off = if total == 0 { 0u64 } else { std.num.min(offset, if total > PAGE_FRAMES { total - PAGE_FRAMES } else { 0u64 }) }
+    let frames = db_frames(c.db, run.id, clamped_off, PAGE_FRAMES)
+    let sensors: Vec<Sensor> = if frames.len() > 0 {
+        let from_us = since(frames[0].at_us, 1000000)
+        let to_us = frames[frames.len() - 1].at_us + 1000000
+        db_sensors(c.db, run.id, from_us, to_us)
+    } else { [] }
+    let prev_sel = c.desk.library.trace.selected
+    let sel = if frames.len() > 0 { std.num.min(prev_sel, frames.len() - 1) } else { 0u64 }
+    c.desk.library.trace = Timeline {
+        frames: move frames,
+        sensors: move sensors,
+        offset: clamped_off,
+        total,
+        selected: sel,
+        pinned: false,
+    }
+    c.ui_dirty = true
+}
+
+priv fn ctrl_open_report(mut c: Controller, id: i64) needs { Sql } {
+    if !c.db.ok || id <= 0 { return }
+    match report_get(c.db, id) {
+        .Some(run) => {
+            c.desk.page = if run.benchmark { BENCHES } else { HISTORY }
+            c.desk.choosing = false
+            c.desk.library.deleting = 0
+            ctrl_load_trace_page(mut c, run, 0)
+            c.desk.library.report = move run
+            c.ui_dirty = true
+        },
+        .None => {
+            c.desk.toast = "Saved report #$id could not be found."
+            c.desk.alert = true
+            c.ui_dirty = true
+        },
+    }
+}
+
+priv fn ctrl_sync_probe(mut c: Controller, requests: std.sync.Channel<ProbeRequest>) {
+    let need = c.dash_open || (c.desk.game.pid != 0 && (c.desk.prefs.history || c.desk.recording || c.desk.visible))
+    let pid = c.desk.game.pid
+    let gen = if pid != 0 { c.generation } else { 0u64 }
+    if need != c.probe_active || pid != c.probe_pid || gen != c.probe_gen {
+        c.probe_active = need
+        c.probe_pid = pid
+        c.probe_gen = gen
+        let _ = requests.try_send(ProbeRequest { active: need, pid, generation: gen })
+    }
+}
+
+priv fn ctrl_sync_capture(mut c: Controller, commands: std.sync.Channel<Control>) needs { TimerHost } {
+    if c.desk.game.pid == 0 { return }
+    let vis = c.dash_open || (c.desk.visible && c.desk.focused)
+    let gr = (c.dash_open && (c.desk.page == OVERVIEW || c.desk.page == LIVE || c.desk.page == EDITOR)) ||
+        (c.desk.visible && c.desk.focused && active_has_graph(c.desk.style))
+    let hist = c.desk.prefs.history && c.db.ok
+    if vis != c.cap_visible || gr != c.cap_graph || hist != c.cap_history ||
+        c.desk.game.width != c.cap_w || c.desk.game.height != c.cap_h {
+        c.cap_visible = vis
+        c.cap_graph = gr
+        c.cap_history = hist
+        c.cap_w = c.desk.game.width
+        c.cap_h = c.desk.game.height
+        let _ = commands.try_send(Control {
+            op: CONFIGURE,
+            generation: c.generation,
+            at: monotonic(c.hz),
+            game: Game { pid: c.desk.game.pid, born: c.desk.game.born, hwnd: c.desk.game.hwnd, width: c.cap_w, height: c.cap_h, name: c.desk.game.name.clone() },
+            history: hist,
+            visible: vis,
+            graph: gr,
+        })
+    }
+}
+
+priv fn ctrl_set_target(mut c: Controller, move next: Game, manual: bool, commands: std.sync.Channel<Control>,
+    requests: std.sync.Channel<ProbeRequest>) needs { Sql, TimerHost, LayerHost } {
+    let same = next.pid != 0 && next.pid == c.desk.game.pid && next.born == c.desk.game.born
+    if same {
+        c.desk.game.hwnd = next.hwnd
+        c.desk.game.width = next.width
+        c.desk.game.height = next.height
+        c.desk.manual = manual
+        ctrl_sync_capture(mut c, commands)
+        ctrl_sync_probe(mut c, requests)
+        return
+    }
+    c.generation += 1
+    c.desk.game = move next
+    c.desk.manual = manual
+    c.desk.started = false
+    c.desk.recording = false
+    c.desk.saving = false
+    c.desk.denied = 0
+    c.desk.interrupted = false
+    c.desk.no_layer = false
+    c.layer_warned = false
+    c.desk.origin = 0
+    c.desk.frozen = Timeline {}
+    c.desk.readings.fps = 0.0
+    c.desk.readings.ms = 0.0
+    c.desk.readings.stats = Summary {}
+    c.desk.readings.bench = Summary {}
+    c.desk.readings.duration = 0
+    c.desk.readings.elapsed = 0
+    c.desk.readings.recording = false
+    c.desk.readings.approximate = false
+    c.desk.readings.frames.clear()
+    c.desk.readings.sensors.clear()
+    layer_hide(mut c.layer)
+    ctrl_load_profile(mut c, c.desk.game.name)
+
+    let vis = c.dash_open || (c.desk.visible && c.desk.focused)
+    let gr = (c.dash_open && (c.desk.page == OVERVIEW || c.desk.page == LIVE || c.desk.page == EDITOR)) ||
+        (c.desk.visible && c.desk.focused && active_has_graph(c.desk.style))
+    let hist = c.desk.prefs.history && c.db.ok
+    c.cap_visible = vis
+    c.cap_graph = gr
+    c.cap_history = hist
+    c.cap_w = c.desk.game.width
+    c.cap_h = c.desk.game.height
+    let send_game = Game {
+        hwnd: c.desk.game.hwnd, pid: c.desk.game.pid, born: c.desk.game.born,
+        name: c.desk.game.name.clone(), width: c.desk.game.width, height: c.desk.game.height,
+    }
+    let _ = commands.try_send(Control {
+        op: TARGET,
+        generation: c.generation,
+        at: monotonic(c.hz),
+        game: move send_game,
+        history: hist,
+        visible: vis,
+        graph: gr,
+    })
+    ctrl_sync_probe(mut c, requests)
+    c.ui_dirty = true
+    c.overlay_dirty = true
+}
+
+priv fn ctrl_check_game(mut c: Controller, commands: std.sync.Channel<Control>,
+    requests: std.sync.Channel<ProbeRequest>) needs { GameHost, Sql, TimerHost, LayerHost } {
+    if c.desk.game.pid != 0 {
+        if !game_alive(c.desk.game) {
+            c.desk.focused = false
+            ctrl_set_target(mut c, Game {}, false, commands, requests)
+        } else {
+            let _ = game_refresh(mut c.desk.game)
+            let was_focused = c.desk.focused
+            let now_focused = game_focused(c.desk.game)
+            c.desk.focused = now_focused
+            if was_focused != now_focused {
+                if !now_focused { layer_hide(mut c.layer) }
+                let _ = commands.try_send(Control { op: FOCUS, generation: c.generation, at: monotonic(c.hz) })
+                ctrl_sync_capture(mut c, commands)
+                c.overlay_dirty = true
+                c.ui_dirty = true
+            } else {
+                ctrl_sync_capture(mut c, commands)
+            }
+            return
+        }
+    }
+    // No active game: check foreground window for automatic game candidate or remembered manual exe.
+    let fg = game_foreground()
+    if fg.pid == 0 { return }
+    let matches_manual = c.desk.manual_name.len > 0 && fg.name == c.desk.manual_name
+    if matches_manual || game_candidate(fg) {
+        c.desk.focused = true
+        ctrl_set_target(mut c, move fg, matches_manual, commands, requests)
+    }
+}
+
+priv fn ctrl_hotkey(mut c: Controller, action: u32, commands: std.sync.Channel<Control>,
+    requests: std.sync.Channel<ProbeRequest>) needs { Sql, TimerHost, LayerHost } {
+    if action == 1 {
+        c.desk.visible = !c.desk.visible
+        if !c.desk.visible { layer_hide(mut c.layer) }
+        c.overlay_dirty = true
+        c.ui_dirty = true
+        ctrl_sync_capture(mut c, commands)
+        ctrl_sync_probe(mut c, requests)
+    } else if action == 7 {
+        if c.desk.game.pid == 0 {
+            c.desk.toast = "Launch or select a game before starting a benchmark."
+            c.desk.alert = true
+            c.ui_dirty = true
+            return
+        }
+        let _ = commands.try_send(Control { op: BENCHMARK, generation: c.generation, at: monotonic(c.hz) })
+    } else if (action >= 2 && action <= 6) || (action >= 8 && action <= 10) {
+        profile_shortcut(mut c.desk.style, action)
+        if c.desk.overridden && c.desk.game.name.len > 0 {
+            ctrl_save_profile(mut c, c.desk.game.name, c.desk.style)
+        } else {
+            c.desk.global = c.desk.style
+            ctrl_save_profile(mut c, "", c.desk.global)
+        }
+        if !c.desk.edited { c.desk.preview = c.desk.style }
+        c.overlay_dirty = true
+        c.ui_dirty = true
+        ctrl_sync_capture(mut c, commands)
+    }
+}
+
+priv fn ctrl_drain_signals(mut c: Controller, tray: Tray, events: std.sync.Channel<Signal>,
+    requests: std.sync.Channel<ProbeRequest>) needs { Sql, Shell } {
+    while true {
+        match events.try_recv() {
+            Result.Ok { value } => {
+                let sig = move value
+                if sig.pid != 0 && c.desk.game.pid != 0 && sig.pid != c.desk.game.pid &&
+                    sig.kind != BENCH_SAVED && sig.kind != SESSION_SAVED && sig.kind != NOT_SAVED {
+                    continue
+                }
+                match sig.kind {
+                    TRACE_STARTED => {
+                        c.desk.started = true
+                        c.desk.denied = 0
+                        c.desk.interrupted = false
+                    },
+                    TRACE_FAILED => {
+                        c.desk.started = false
+                        c.desk.denied = sig.code
+                        c.desk.interrupted = sig.interrupted
+                        c.desk.recording = false
+                        c.desk.saving = false
+                        c.desk.toast = status_help(sig.code)
+                        c.desk.alert = true
+                        if !c.dash_open { tray_notice(tray, if sig.code == 5 { "ETW capture access denied. Open Redline for recovery instructions." } else { "Capture stopped (Windows error ${sig.code})." }) }
+                    },
+                    FIRST_FRAME => {
+                        c.desk.started = true
+                        c.desk.denied = 0
+                    },
+                    BENCH_BEGAN => {
+                        c.desk.recording = true
+                        c.desk.saving = false
+                        c.desk.readings.recording = true
+                        c.desk.toast = "Benchmark started."
+                        c.desk.alert = false
+                        c.overlay_dirty = true
+                        ctrl_sync_probe(mut c, requests)
+                        if !c.dash_open && !c.desk.visible { tray_notice(tray, "Benchmark started.") }
+                    },
+                    BENCH_ENDING => {
+                        c.desk.recording = false
+                        c.desk.saving = true
+                        c.desk.readings.recording = false
+                        c.desk.toast = "Stopping benchmark and finalizing exact statistics..."
+                        c.desk.alert = false
+                        c.overlay_dirty = true
+                    },
+                    BENCH_EMPTY => {
+                        c.desk.recording = false
+                        c.desk.saving = false
+                        c.desk.readings.recording = false
+                        c.desk.toast = "Benchmark had no valid frame data and was not saved."
+                        c.desk.alert = true
+                        c.overlay_dirty = true
+                        ctrl_sync_probe(mut c, requests)
+                        if !c.dash_open { tray_notice(tray, "Benchmark had no valid frames and was not saved.") }
+                    },
+                    BENCH_SAVED => {
+                        c.desk.recording = false
+                        c.desk.saving = false
+                        c.desk.readings.recording = false
+                        c.desk.last_run = sig.id
+                        c.desk.toast = if sig.interrupted { "Benchmark saved (marked interrupted)." } else { "Benchmark saved." }
+                        c.desk.alert = sig.interrupted
+                        ctrl_refresh_lists(mut c)
+                        ctrl_sync_probe(mut c, requests)
+                        if !c.dash_open { tray_notice(tray, c.desk.toast) }
+                    },
+                    SESSION_SAVED => {
+                        if c.desk.last_run == 0 { c.desk.last_run = sig.id }
+                        ctrl_refresh_lists(mut c)
+                    },
+                    NOT_SAVED => {
+                        c.desk.saving = false
+                        c.desk.db_error = if sig.detail.len > 0 { sig.detail } else { "SQLite write failed" }
+                        c.desk.toast = "Recording unsaved: ${c.desk.db_error}"
+                        c.desk.alert = true
+                        if !c.dash_open { tray_notice(tray, "Recording could not be saved. Live monitoring continues.") }
+                    },
+                    OVERFLOW => {
+                        c.desk.toast = "Storage queue overflowed; recording marked partial while capture continues."
+                        c.desk.alert = true
+                    },
+                    SENSOR_GAP => {},
+                    _ => {},
+                }
+                c.ui_dirty = true
+            },
+            Result.Err {} => break,
+        }
+    }
+}
+
+priv fn ctrl_drain_data(mut c: Controller, snapshots: std.sync.Channel<Snapshot>,
+    reports: std.sync.Channel<Probe>, now: u64) {
+    let got_snap = false
+    while true {
+        match snapshots.try_recv() {
+            Result.Ok { value } => {
+                let s = move value
+                if s.generation != c.generation { continue }
+                c.desk.origin = s.origin
+                c.desk.readings.fps = s.fps
+                c.desk.readings.ms = s.ms
+                c.desk.readings.duration = s.duration
+                c.desk.readings.elapsed = s.elapsed
+                c.desk.readings.stats = s.stats
+                c.desk.readings.bench = s.bench
+                c.desk.readings.approximate = s.approximate
+                c.desk.readings.recording = c.desk.recording
+                c.desk.readings.frames = move s.frames
+                got_snap = true
+            },
+            Result.Err {} => break,
+        }
+    }
+    if got_snap { c.ui_dirty = true }
+
+    let got_probe = false
+    while true {
+        match reports.try_recv() {
+            Result.Ok { value } => {
+                let p = move value
+                if p.generation != 0 && p.generation != c.generation { continue }
+                c.last_sensor_at = now
+                c.desk.readings.sensor = p.sample
+                c.desk.readings.hardware = move p.hardware
+                if c.desk.readings.sensors.len() >= MAX_LIVE_SENSORS {
+                    // Drop oldest sample to keep live sensor history bounded.
+                    let n = c.desk.readings.sensors.len()
+                    for i in 1u64..n { c.desk.readings.sensors[i - 1] = c.desk.readings.sensors[i] }
+                    c.desk.readings.sensors[n - 1] = p.sample
+                } else {
+                    c.desk.readings.sensors.push(p.sample)
+                }
+                got_probe = true
+            },
+            Result.Err {} => break,
+        }
+    }
+    if got_probe { c.ui_dirty = true }
+
+    // Never display frozen or zeroed sensor readings after 3 seconds without a fresh sample.
+    if c.last_sensor_at != 0 && since(now, c.last_sensor_at) > 3000000 {
+        c.desk.readings.sensor = Sensor {}
+        c.last_sensor_at = 0
+        c.overlay_dirty = true
+        c.ui_dirty = true
+    }
+}
+
+priv fn ctrl_paint_overlay(mut c: Controller, tray: Tray, now: u64) needs { LayerHost, Shell, std.Unsafe } {
+    if !c.desk.visible || c.desk.game.pid == 0 || !c.desk.focused {
+        layer_hide(mut c.layer)
+        return
+    }
+    let text_due = c.overlay_dirty || since(now, c.last_text_paint) >= 250000
+    if text_due {
+        c.cached_overlay = overlay_content(c.desk.style, c.desk.readings)
+        c.last_text_paint = now
+    }
+    let graph_due = c.cached_overlay.graph && since(now, c.last_graph_paint) >= 67000
+    if !text_due && !graph_due && c.layer.shown { return }
+    if graph_due { c.last_graph_paint = now }
+    c.overlay_dirty = false
+
+    let ok = layer_draw(mut c.layer, c.desk.game.hwnd, c.desk.style, c.cached_overlay, c.desk.readings.frames.view_of())
+    if !ok {
+        c.desk.no_layer = true
+        if !c.layer_warned {
+            c.layer_warned = true
+            if !c.dash_open { tray_notice(tray, "Overlay could not display for this game. Monitoring continues in the tray.") }
+        }
+        c.ui_dirty = true
+    } else if c.desk.no_layer {
+        c.desk.no_layer = false
+        c.layer_warned = false
+        c.ui_dirty = true
+    }
+}
+
+priv fn ctrl_apply_intent(mut c: Controller, m: Intent, mut tray: Tray,
+    commands: std.sync.Channel<Control>, requests: std.sync.Channel<ProbeRequest>)
+    needs { Sql, Shell, GameHost, LayerHost, TimerHost } {
+    if m.action == 0 { return }
+    match m.action {
+        NAV => {
+            c.desk.page = m.item.to_u32()
+            c.desk.choosing = false
+            c.desk.library.report = Run {}
+            c.desk.library.deleting = 0
+            c.desk.library.clearing = false
+            c.desk.library.offset = 0
+            if c.desk.page == BENCHES || c.desk.page == HISTORY || c.desk.page == COMPARE || c.desk.page == OVERVIEW {
+                ctrl_refresh_lists(mut c)
+            }
+            if c.desk.page == EDITOR && !c.desk.edited {
+                c.desk.edit_name = if c.desk.game.name.len > 0 && c.desk.overridden { c.desk.game.name.clone() } else { "" }
+                c.desk.preview = if c.desk.edit_name.len > 0 { c.desk.style } else { c.desk.global }
+            }
+            ctrl_sync_capture(mut c, commands)
+        },
+        QUIT_APP => { c.quit = true },
+        RESET_BANNER => { c.desk.toast = ""; c.desk.alert = false; c.desk.last_run = 0 },
+        TOGGLE_OVERLAY => { ctrl_hotkey(mut c, 1, commands, requests) },
+        TOGGLE_BENCH => { ctrl_hotkey(mut c, 7, commands, requests) },
+        RETRY_CAPTURE => {
+            if c.desk.game.pid != 0 {
+                let g = Game {
+                    hwnd: c.desk.game.hwnd, pid: c.desk.game.pid, born: c.desk.game.born,
+                    name: c.desk.game.name.clone(), width: c.desk.game.width, height: c.desk.game.height,
+                }
+                c.desk.game.pid = 0
+                ctrl_set_target(mut c, move g, c.desk.manual, commands, requests)
+            } else {
+                ctrl_check_game(mut c, commands, requests)
+            }
+        },
+        CHOOSE | REFRESH_GAMES => {
+            c.desk.choices = game_list()
+            c.desk.choosing = true
+            c.desk.game_page = 0
+        },
+        CLOSE_CHOOSER => { c.desk.choosing = false },
+        PAGE_GAMES => {
+            let n = c.desk.choices.len()
+            let pages = if n == 0 { 1u64 } else { (n + 9) / 10 }
+            c.desk.game_page = clamped(c.desk.game_page.to_u32(), m.delta, 0, pages.to_i64() - 1).to_u64()
+        },
+        CHOOSE_AUTO => {
+            c.desk.choosing = false
+            c.desk.manual = false
+            c.desk.manual_name = ""
+            if c.db.ok { let _ = db_put(c.db, "manual_game", "") }
+            ctrl_set_target(mut c, Game {}, false, commands, requests)
+            ctrl_check_game(mut c, commands, requests)
+            c.desk.toast = "Switched to automatic game detection."
+            c.desk.alert = false
+        },
+        PICK_TARGET => {
+            if m.item < c.desk.choices.len() {
+                let g = c.desk.choices[m.item]
+                let pick_g = Game { hwnd: g.hwnd, pid: g.pid, born: g.born, name: g.name.clone(), width: g.width, height: g.height }
+                c.desk.manual_name = g.name.clone()
+                if c.db.ok { let _ = db_put(c.db, "manual_game", g.name) }
+                c.desk.choosing = false
+                c.desk.focused = game_focused(pick_g)
+                ctrl_set_target(mut c, move pick_g, true, commands, requests)
+                c.desk.toast = "Monitoring ${c.desk.game.name} (PID ${c.desk.game.pid})."
+                c.desk.alert = false
+            }
+        },
+        FORGET_GAME => {
+            c.desk.manual_name = ""
+            if c.db.ok { let _ = db_put(c.db, "manual_game", "") }
+            c.desk.toast = "Cleared remembered manual game."
+            c.desk.alert = false
+        },
+        INSPECT | STEP | WORST | SPIKE_NEXT => {
+            if c.desk.library.report.id > 0 {
+                inspect_trace(mut c.desk.library.trace, m)
+            } else {
+                live_inspect(mut c.desk, m)
+            }
+        },
+        RESUME => { c.desk.frozen = Timeline {} },
+        GO_REPORT | LOAD_RUN => { ctrl_open_report(mut c, m.item.to_i64()) },
+        RETURN_LIST => { c.desk.library.report = Run {}; c.desk.library.deleting = 0; ctrl_refresh_lists(mut c) },
+        FILTER => {
+            if m.item < c.desk.library.games.len() {
+                c.desk.library.filter = c.desk.library.games[m.item].clone()
+                c.desk.library.offset = 0
+                ctrl_refresh_lists(mut c)
+            }
+        },
+        CLEAR_FILTER => {
+            c.desk.library.filter = ""
+            c.desk.library.offset = 0
+            ctrl_refresh_lists(mut c)
+        },
+        PAGE_LIST => {
+            let next_off = std.num.max(0i64, c.desk.library.offset.to_i64() + m.delta).to_u64()
+            c.desk.library.offset = next_off
+            ctrl_refresh_lists(mut c)
+        },
+        PAGE_TRACE => {
+            if c.desk.library.report.id > 0 {
+                let next_off = std.num.max(0i64, c.desk.library.trace.offset.to_i64() + m.delta).to_u64()
+                let rep = c.desk.library.report
+                ctrl_load_trace_page(mut c, rep, next_off)
+            }
+        },
+        LAST_PAGE => {
+            if c.desk.library.report.id > 0 {
+                let total = c.desk.library.trace.total
+                let off = if total > PAGE_FRAMES { total - PAGE_FRAMES } else { 0u64 }
+                let rep = c.desk.library.report
+                ctrl_load_trace_page(mut c, rep, off)
+            }
+        },
+        COMPARE_A => {
+            if c.db.ok {
+                if report_get(c.db, m.item.to_i64()) is .Some(run) {
+                    c.desk.library.left = move run
+                    c.desk.toast = "Set Run A: ${c.desk.library.left.game}."
+                    c.desk.alert = false
+                }
+            }
+        },
+        COMPARE_B => {
+            if c.db.ok {
+                if report_get(c.db, m.item.to_i64()) is .Some(run) {
+                    c.desk.library.right = move run
+                    c.desk.toast = "Set Run B: ${c.desk.library.right.game}."
+                    c.desk.alert = false
+                }
+            }
+        },
+        CLEAR_COMPARE => { c.desk.library.left = Run {}; c.desk.library.right = Run {} },
+        DELETE_RUN => { c.desk.library.deleting = m.item.to_i64() },
+        CANCEL_DELETE => { c.desk.library.deleting = 0 },
+        CONFIRM_DELETE => {
+            let id = c.desk.library.deleting
+            c.desk.library.deleting = 0
+            if c.db.ok && id > 0 && report_delete(c.db, id) {
+                if c.desk.library.report.id == id { c.desk.library.report = Run {} }
+                if c.desk.library.left.id == id { c.desk.library.left = Run {} }
+                if c.desk.library.right.id == id { c.desk.library.right = Run {} }
+                c.desk.toast = "Deleted saved run."
+                c.desk.alert = false
+                ctrl_refresh_lists(mut c)
+            }
+        },
+        CLEAR => { c.desk.library.clearing = true },
+        CANCEL_CLEAR => { c.desk.library.clearing = false },
+        CONFIRM_CLEAR => {
+            c.desk.library.clearing = false
+            if c.db.ok && report_clear(c.db) {
+                c.desk.library.report = Run {}
+                c.desk.library.left = Run {}
+                c.desk.library.right = Run {}
+                c.desk.library.offset = 0
+                c.desk.toast = "Cleared all saved history."
+                c.desk.alert = false
+                ctrl_refresh_lists(mut c)
+            }
+        },
+        RECORD_HISTORY => {
+            c.desk.prefs.history = !c.desk.prefs.history
+            ctrl_save_prefs(mut c)
+            ctrl_sync_capture(mut c, commands)
+            ctrl_sync_probe(mut c, requests)
+        },
+        RETENTION => {
+            c.desk.prefs.retention = m.item.to_u32()
+            ctrl_save_prefs(mut c)
+            if c.db.ok && c.desk.prefs.retention > 0 {
+                let cutoff = epoch() - c.desk.prefs.retention.to_i64() * 86400
+                let _ = report_prune(c.db, cutoff)
+                ctrl_refresh_lists(mut c)
+            }
+        },
+        AUTOSTART => {
+            let want = !c.desk.prefs.startup
+            if shell_startup(want) {
+                c.desk.prefs.startup = want
+                ctrl_save_prefs(mut c)
+                c.desk.toast = if want { "Redline will launch in the tray at Windows sign-in." } else { "Disabled Windows sign-in startup." }
+                c.desk.alert = false
+            } else {
+                c.desk.toast = "Could not update Windows sign-in startup registry entry."
+                c.desk.alert = true
+            }
+        },
+        RETRY_STORAGE => {
+            if c.desk.db_path.len > 0 {
+                let next_db = db_open(c.desk.db_path)
+                if next_db.ok {
+                    db_close(std.mem.replace(mut c.db, move next_db))
+                    c.desk.db_error = ""
+                    c.desk.toast = "Local database reconnected."
+                    c.desk.alert = false
+                    ctrl_refresh_lists(mut c)
+                    ctrl_sync_capture(mut c, commands)
+                } else {
+                    c.desk.db_error = db_error(next_db)
+                    db_close(move next_db)
+                }
+            }
+        },
+        EDIT_KEYS => {
+            if m.item < 10 {
+                c.desk.bind = m.item
+                c.desk.chord = c.desk.prefs.keys[m.item]
+                c.desk.bind_error = ""
+            }
+        },
+        KEY_MOD => {
+            c.desk.chord = c.desk.chord ^ m.item.to_u32()
+            c.desk.bind_error = ""
+        },
+        KEY_SET => {
+            c.desk.chord = (c.desk.chord & 0xff00u32) | (m.item.to_u32() & 255u32)
+            c.desk.bind_error = ""
+        },
+        KEY_CANCEL => { c.desk.bind = 10; c.desk.bind_error = "" },
+        KEY_SAVE => {
+            if c.desk.bind < 10 {
+                let code = c.desk.chord
+                if !key_valid(code) {
+                    c.desk.bind_error = "Choose a modifier (Alt/Ctrl/Shift/Win) plus a key, or a function key F1–F12."
+                } else if key_conflict(c.desk.prefs, c.desk.bind, code) != 0 {
+                    c.desk.bind_error = "That shortcut is already assigned to another Redline action."
+                } else {
+                    c.desk.prefs.keys[c.desk.bind] = code
+                    c.desk.bind = 10
+                    c.desk.bind_error = ""
+                    ctrl_save_prefs(mut c)
+                    let err = tray_keys(mut tray, c.desk.prefs)
+                    c.desk.bindings = tray.bindings
+                    c.desk.toast = if err.len > 0 { err } else { "Saved global shortcut." }
+                    c.desk.alert = c.desk.toast.starts_with("Shortcut")
+                }
+            }
+        },
+        KEY_DEFAULTS => {
+            let def = Preferences {}
+            c.desk.prefs.keys = def.keys
+            c.desk.bind = 10
+            c.desk.bind_error = ""
+            ctrl_save_prefs(mut c)
+            let err = tray_keys(mut tray, c.desk.prefs)
+            c.desk.bindings = tray.bindings
+            c.desk.toast = if err.len > 0 { err } else { "Restored default global shortcuts." }
+            c.desk.alert = c.desk.toast.starts_with("Shortcut")
+        },
+        EDIT_SCOPE => {
+            c.desk.edited = false
+            if m.item == 0 {
+                c.desk.edit_name = ""
+                c.desk.preview = c.desk.global
+            } else if c.desk.game.name.len > 0 {
+                c.desk.edit_name = c.desk.game.name.clone()
+                c.desk.preview = c.desk.style
+            }
+        },
+        PRESET | CORNER | CHANGE_SCALE | SIZE_TEXT | OPACITY | CUSTOM_X | CUSTOM_Y | INK | BACK | FLOW | METRIC | PRIOR | LATER => {
+            adjust(mut c.desk.preview, m)
+            c.desk.edited = true
+        },
+        SAVE_PROFILE => {
+            if c.desk.edit_name.len == 0 {
+                c.desk.global = c.desk.preview
+                ctrl_save_profile(mut c, "", c.desk.global)
+                if !c.desk.overridden { c.desk.style = c.desk.global }
+                c.desk.toast = "Saved global overlay profile."
+            } else {
+                ctrl_save_profile(mut c, c.desk.edit_name, c.desk.preview)
+                if c.desk.edit_name == c.desk.game.name {
+                    c.desk.style = c.desk.preview
+                    c.desk.overridden = true
+                }
+                c.desk.toast = "Saved per-game overlay profile for ${c.desk.edit_name}."
+            }
+            c.desk.edited = false
+            c.desk.alert = false
+            c.overlay_dirty = true
+            ctrl_sync_capture(mut c, commands)
+        },
+        RESET_PROFILE => {
+            if c.desk.edit_name.len == 0 {
+                c.desk.global = default_profile()
+                c.desk.preview = c.desk.global
+                ctrl_save_profile(mut c, "", c.desk.global)
+                if !c.desk.overridden { c.desk.style = c.desk.global }
+                c.desk.toast = "Restored default global overlay profile."
+            } else {
+                if c.db.ok { let _ = db_put(c.db, prefs_key(c.desk.edit_name), "") }
+                c.desk.preview = c.desk.global
+                if c.desk.edit_name == c.desk.game.name {
+                    c.desk.style = c.desk.global
+                    c.desk.overridden = false
+                }
+                c.desk.toast = "Restored global inheritance for ${c.desk.edit_name}."
+            }
+            c.desk.edited = false
+            c.desk.alert = false
+            c.overlay_dirty = true
+            ctrl_sync_capture(mut c, commands)
+        },
+        PAGE_CORES => {
+            let n = std.num.min(c.desk.readings.sensor.core_count.to_u64(), 128u64)
+            let pages = if n == 0 { 1u64 } else { (n + 15) / 16 }
+            c.desk.cores = clamped(c.desk.cores.to_u32(), m.delta, 0, pages.to_i64() - 1).to_u64()
+        },
+        _ => {},
+    }
+    c.ui_dirty = true
+}

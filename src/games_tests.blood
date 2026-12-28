@@ -1,0 +1,49 @@
+namespace redline
+
+priv fn games_test_match(path: str, cls: str) -> bool {
+    let image = std.utf16.utf8_to_utf16(path)
+    game_recognized(mut image, cls)
+}
+
+test "games expose the image basename, preserving Unicode and original case" {
+    assert game_basename(std.utf16.utf8_to_utf16("D:\\Private\\ゲーム\\Δelta.EXE")) == "Δelta.EXE"
+}
+
+test "game detection accepts library installs, standalone engine windows and non-Steam games" {
+    assert games_test_match("D:\\Library\\SteamApps\\Common\\Race\\Race.EXE", "SDL_app")
+    assert games_test_match("D:\\SteamApps\\Common\\Crash\\CrashBandicoot.exe", "SDL_app")
+    assert games_test_match("D:\\XboxGames\\Flight\\Content\\Flight.exe", "Win32")
+    assert games_test_match("E:\\GOG Games\\Quest\\Quest.exe", "GLFW30")
+    assert games_test_match("E:\\Epic Games\\Rally\\Race.exe", "SDL_app")
+    assert games_test_match("D:\\Indie\\Quest.exe", "UnityWndClass")
+    assert games_test_match("D:\\Indie\\Quest.exe", "UnrealWindow")
+    assert games_test_match("D:\\Riot Games\\Game\\League of Legends.exe", "RiotWindowClass")
+    assert games_test_match("D:\\Riot Games\\VALORANT-Win64-Shipping.exe", "Windows")
+    assert games_test_match("D:\\Minecraft Launcher\\runtime\\javaw.exe", "GLFW30")
+}
+
+test "game detection excludes clients and helpers even in the game's directory" {
+    assert !games_test_match("D:\\SteamApps\\Common\\Quest\\LaunchER.exe", "UnityWndClass")
+    assert !games_test_match("D:\\SteamApps\\Common\\Quest\\CrashReportClient.exe", "UnrealWindow")
+    assert !games_test_match("D:\\Epic Games\\Launcher\\Portal\\EpicGamesLauncher.exe", "UnrealWindow")
+    assert !games_test_match("D:\\SteamApps\\Common\\Quest\\browser.exe", "Chrome_WidgetWin_1")
+    assert !games_test_match("D:\\SteamApps\\Common\\Quest\\Firefox.exe", "MozillaWindowClass")
+    assert !games_test_match("D:\\SteamApps\\Common\\Wallpaper Engine\\wallpaper64.exe", "Win32")
+    assert !games_test_match("D:\\Riot Games\\LeagueClientUx.exe", "UnityWndClass")
+}
+
+test "ordinary windows do not qualify by generic class, path substring or screen coverage" {
+    assert !games_test_match("C:\\Tools\\Player.exe", "SDL_app")
+    assert !games_test_match("C:\\Tools\\javaw.exe", "GLFW30")
+    assert !games_test_match("C:\\Tools\\Player.exe", "Win32")
+    assert !games_test_match("C:\\SteamApps\\CommonTools\\app.exe", "Win32")
+    assert !games_test_match("C:\\Epic Games\\UE_5.6\\Engine\\Tool.exe", "Win32")
+}
+
+test "game selection ranks client pixels independently of monitor placement or orientation" {
+    let wide = Game { width: 2560, height: 1080 }
+    let portrait = Game { width: 1440, height: 2560 }
+    assert game_larger(portrait, wide)
+    assert !game_larger(wide, portrait)
+    assert !game_larger(Game { width: 1080, height: 2560 }, wide)
+}

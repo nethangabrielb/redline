@@ -1,0 +1,295 @@
+namespace redline
+
+priv struct LaunchArgs {
+    tray_only: bool = false
+    report_id: i64 = 0
+    db_override: str = ""
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+priv fn parse_args_from(args: [str]) -> LaunchArgs {
+    let out = LaunchArgs {}
+    let i = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--tray" { out.tray_only = true }
+        else if (a == "--report" || a == "--open-report") && i + 1 < args.len {
+            i += 1
+            out.report_id = parse_i64_or(args[i], 0)
+        } else if a == "--db" && i + 1 < args.len {
+            i += 1
+            out.db_override = args[i].clone()
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_args() -> LaunchArgs needs { std.sys.Env } {
+    let args = std.os.args()
+    parse_args_from(args.view_of())
+}
+
+priv fn resolve_db_path(override_path: str) -> str needs { std.sys.Env } {
+    if override_path.len > 0 { return override_path.clone() }
+    let env_db = std.sys.Env.var("REDLINE_DB") ?? ""
+    if env_db.len > 0 { return env_db }
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if base.len == 0 { return "redline.sqlite" }
+    "$base\\Redline\\redline.sqlite"
+}
+
+priv fn open_dashboard(mut win: ui.Window, mut scene: ui.Scene<Intent>, mut c: Controller,
+    commands: std.sync.Channel<Control>, requests: std.sync.Channel<ProbeRequest>)
+    needs { ui.WindowHost, Sql, TimerHost } {
+    if c.dash_open && win.is_open() {
+        win.set_visible(true)
+        c.ui_dirty = true
+        return
+    }
+    let next = ui.Window.open(1160.0, 740.0, "Redline", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 900.0, min_h_pt: 580.0 })
+    if !next.is_open() { return }
+    let _ = next.font(ui.FACE_REGULAR, "Segoe UI", 1u8)
+    let _ = next.font(ui.FACE_MEDIUM, "Segoe UI", 2u8)
+    let _ = next.font(ui.FACE_SEMIBOLD, "Segoe UI", 3u8)
+    let _ = next.font(ui.FACE_BOLD, "Segoe UI", 4u8)
+    let _ = next.font(ui.FACE_TABULAR_MONO, "Consolas", 1u8)
+    win = move next
+    scene = ui.Scene.open<Intent>(512, 1160.0, 740.0)
+    c.dash_open = true
+    c.ui_dirty = true
+    ctrl_refresh_lists(mut c)
+    ctrl_sync_capture(mut c, commands)
+    ctrl_sync_probe(mut c, requests)
+}
+
+priv fn close_dashboard(mut win: ui.Window, mut scene: ui.Scene<Intent>, mut c: Controller,
+    commands: std.sync.Channel<Control>, requests: std.sync.Channel<ProbeRequest>)
+    needs { ui.WindowHost, TimerHost } {
+    if !c.dash_open { return }
+    scene.close()
+    win.close()
+    win = ui.Window.headless(ui.tokens.Theme.Dark)
+    scene = ui.Scene.open<Intent>(16, 1.0, 1.0)
+    c.dash_open = false
+    c.desk.frozen = Timeline {}
+    c.desk.choosing = false
+    ctrl_sync_capture(mut c, commands)
+    ctrl_sync_probe(mut c, requests)
+}
+
+priv fn handle_tray_cmd(cmd: u32, rep_id: i64, mut c: Controller, mut tray: Tray,
+    mut win: ui.Window, mut scene: ui.Scene<Intent>,
+    commands: std.sync.Channel<Control>, requests: std.sync.Channel<ProbeRequest>)
+    needs { Shell, Sql, GameHost, LayerHost, TimerHost, ui.WindowHost } {
+    if cmd >= 1 && cmd <= 10 {
+        ctrl_hotkey(mut c, cmd, commands, requests)
+    } else if cmd == OPEN {
+        open_dashboard(mut win, mut scene, mut c, commands, requests)
+    } else if cmd == SETTINGS {
+        c.desk.page = OPTIONS
+        open_dashboard(mut win, mut scene, mut c, commands, requests)
+    } else if cmd == REPORT {
+        open_dashboard(mut win, mut scene, mut c, commands, requests)
+        if rep_id > 0 { ctrl_open_report(mut c, rep_id) }
+    } else if cmd == SELECT_AUTO {
+        ctrl_apply_intent(mut c, intent(CHOOSE_AUTO), mut tray, commands, requests)
+    } else if cmd == RETRY {
+        ctrl_apply_intent(mut c, intent(RETRY_CAPTURE), mut tray, commands, requests)
+    } else if cmd == FOCUS_CHANGED {
+        ctrl_check_game(mut c, commands, requests)
+    } else if cmd == EXPLORER_RESTART {
+        let _ = tray_add(tray)
+    } else if cmd == KEY_OVERFLOW || cmd == SIGNAL_OVERFLOW {
+        c.desk.toast = "Event queue overflow occurred under heavy load; live monitoring continues."
+        c.desk.alert = true
+        c.ui_dirty = true
+    } else if cmd == QUIT {
+        c.quit = true
+    } else if cmd == POPUP {
+        let games = game_list()
+        let choice = tray_menu(tray, c.desk.prefs, c.desk.style, TrayState { shown: c.desk.visible, recording: c.desk.recording }, games, c.desk.game)
+        if choice >= PICK_GAME {
+            let idx = (choice - PICK_GAME).to_u64()
+            if idx < games.len() {
+                let g = games[idx]
+                let pick_g = Game { hwnd: g.hwnd, pid: g.pid, born: g.born, name: g.name.clone(), width: g.width, height: g.height }
+                c.desk.manual_name = g.name.clone()
+                if c.db.ok { let _ = db_put(c.db, "manual_game", g.name) }
+                c.desk.focused = game_focused(pick_g)
+                ctrl_set_target(mut c, move pick_g, true, commands, requests)
+            }
+        } else if choice != 0 {
+            handle_tray_cmd(choice, 0, mut c, mut tray, mut win, mut scene, commands, requests)
+        }
+    }
+}
+
+priv fn run_app(launch: LaunchArgs) -> u8
+    needs { Shell, Sql, GameHost, LayerHost, TimerHost, PresentHost, SensorHost, ui.WindowHost, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.Unsafe } {
+    let tray = tray_begin(launch.report_id)
+    if tray.hwnd == 0 { return 0u8 }
+
+    let hz = frequency()
+    let db_path = resolve_db_path(launch.db_override)
+    let dir_err = ""
+    try { std.fs_ops.ensure_parent(db_path)? } catch { std.os.Errno { code } => { dir_err = "Could not create data directory (errno $code)" } }
+
+    let db = db_open(db_path)
+    let c = Controller { hz }
+    c.desk.db_path = db_path.clone()
+    c.desk.global = default_profile()
+    c.desk.style = c.desk.global
+    c.desk.preview = c.desk.global
+
+    if db.ok {
+        let _ = db_recover(db)
+        c.desk.prefs = prefs_load(db_get(db, "prefs"))
+        c.desk.global = profile_load(db_get(db, "overlay"), default_profile())
+        c.desk.style = c.desk.global
+        c.desk.preview = c.desk.global
+        c.desk.manual_name = db_get(db, "manual_game")
+        if c.desk.prefs.retention > 0 {
+            let cutoff = epoch() - c.desk.prefs.retention.to_i64() * 86400
+            let _ = report_prune(db, cutoff)
+        }
+    } else {
+        let err = db_error(db)
+        c.desk.db_error = if err.len > 0 { err } else { dir_err }
+    }
+    c.db = move db
+
+    let key_err = tray_keys(mut tray, c.desk.prefs)
+    c.desk.bindings = tray.bindings
+    if key_err.len > 0 {
+        c.desk.toast = key_err.clone()
+        c.desk.alert = true
+        tray_notice(tray, key_err)
+    }
+
+    let commands = std.sync.Channel.new<Control>(64)
+    let events = std.sync.Channel.new<Signal>(64)
+    let snapshots = std.sync.Channel.new<Snapshot>(4)
+    let disk = std.sync.Channel.new<Parcel>(DISK_CAP)
+    let requests = std.sync.Channel.new<ProbeRequest>(8)
+    let reports = std.sync.Channel.new<Probe>(8)
+
+    let hwnd = tray.hwnd
+    let writer_path = db_path.clone()
+
+    scope(max_concurrency = 4) {
+        let w_writer = fork { writer_loop(writer_path, hwnd, disk, events) }
+        let w_capture = fork { capture_loop(hz, hwnd, commands, events, snapshots, disk) }
+        let w_probe = fork { probe_loop(hz, hwnd, requests, reports, commands, events) }
+
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        let scene = ui.Scene.open<Intent>(16, 1.0, 1.0)
+        let ev_buf = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let text = ui.OutlineText {}
+        let tray_cmds = [0u32; 40]
+
+        if !launch.tray_only || launch.report_id > 0 {
+            open_dashboard(mut win, mut scene, mut c, commands, requests)
+            if launch.report_id > 0 { ctrl_open_report(mut c, launch.report_id) }
+        }
+        ctrl_check_game(mut c, commands, requests)
+
+        while !c.quit {
+            let now = monotonic(hz)
+            if c.dash_open {
+                let wait_ms = if c.desk.game.pid != 0 { 67u64 } else { 250u64 }
+                let still_open = {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                    win.poll_inputs(wait_ms, mut into, mut scene, mut c.desk, text)
+                }
+                if !still_open {
+                    close_dashboard(mut win, mut scene, mut c, commands, requests)
+                } else if !c.desk.commands.is_empty() {
+                    let queued = std.mem.replace(mut c.desk.commands, [])
+                    for i in 0u64..queued.len() {
+                        ctrl_apply_intent(mut c, queued[i], mut tray, commands, requests)
+                    }
+                }
+            } else {
+                let wait_ms = if c.desk.game.pid == 0 {
+                    0xffffffffu32
+                } else if c.desk.visible && c.desk.focused {
+                    if c.cached_overlay.graph { 67u32 } else { 250u32 }
+                } else {
+                    500u32
+                }
+                tray_wait(wait_ms)
+            }
+
+            let rep_id = 0i64
+            let n = tray_messages(tray, mut tray_cmds, mut rep_id)
+            for i in 0u64..n {
+                handle_tray_cmd(tray_cmds[i], rep_id, mut c, mut tray, mut win, mut scene, commands, requests)
+                if c.quit { break }
+            }
+            if c.quit { break }
+
+            now = monotonic(hz)
+            if c.desk.game.pid != 0 && since(now, c.last_game_check) >= 500000 {
+                c.last_game_check = now
+                ctrl_check_game(mut c, commands, requests)
+            }
+            ctrl_drain_signals(mut c, tray, events, requests)
+            ctrl_drain_data(mut c, snapshots, reports, now)
+            ctrl_paint_overlay(mut c, tray, now)
+
+            if c.dash_open && win.is_open() {
+                if c.ui_dirty {
+                    scene.invalidate()
+                    c.ui_dirty = false
+                }
+                let kind = scene.step_host(c.desk, mut win)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = win.present(mut scene, kind, scene.wants_frame())
+                }
+            }
+        }
+
+        close_dashboard(mut win, mut scene, mut c, commands, requests)
+        layer_close(move c.layer)
+        requests.close()
+        let _ = std.tasks.Task.join(move w_probe)
+        commands.close()
+        let _ = std.tasks.Task.join(move w_capture)
+        let _ = std.tasks.Task.join(move w_writer)
+    }
+
+    let _ = std.sync.Channel.into_vec<Control>(move commands)
+    let _ = std.sync.Channel.into_vec<Signal>(move events)
+    let _ = std.sync.Channel.into_vec<Snapshot>(move snapshots)
+    let _ = std.sync.Channel.into_vec<Parcel>(move disk)
+    let _ = std.sync.Channel.into_vec<ProbeRequest>(move requests)
+    let _ = std.sync.Channel.into_vec<Probe>(move reports)
+    db_close(move c.db)
+    tray_stop(move tray)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.SystemEnv,
+            std.os.Libc,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            TimerHost,
+            PresentHost,
+            SensorHost,
+            Sql,
+            Shell,
+            GameHost,
+            LayerHost,
+            ui.WindowHost,
+        } {
+            let launch = parse_args()
+            run_app(launch)
+        }
+    }
+}

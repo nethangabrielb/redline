@@ -1,0 +1,176 @@
+namespace redline
+
+const TRACE_STARTED: u32 = 1
+const TRACE_FAILED: u32 = 2
+const BENCH_BEGAN: u32 = 3
+const BENCH_ENDING: u32 = 4
+const BENCH_EMPTY: u32 = 5
+const BENCH_SAVED: u32 = 6
+const SESSION_SAVED: u32 = 7
+const NOT_SAVED: u32 = 8
+const OVERFLOW: u32 = 9
+const FIRST_FRAME: u32 = 10
+const SENSOR_GAP: u32 = 11
+
+struct Signal {
+    kind: u32
+    pid: u32 = 0
+    id: i64 = 0
+    code: u32 = 0
+    interrupted: bool = false
+    detail: str = ""
+}
+
+fn announce(events: std.sync.Channel<Signal>, hwnd: u64, move msg: Signal) needs { TimerHost } {
+    let ok = events.try_send(move msg).is_ok()
+    if hwnd != 0 { let _ = TimerHost.wake(hwnd, if ok { 0u32 } else { 0x8034u32 }, 0, 0) }
+}
+
+// Only the capture worker produces blocks. On backpressure reserve room for
+// finalization, seal only committed data as interrupted, and keep measuring.
+const DISK_CAP: u64 = 64
+const WRITE_OPEN: u32 = 1
+const WRITE_DATA: u32 = 2
+const WRITE_FINISH: u32 = 3
+const WRITE_CANCEL: u32 = 4
+
+struct Block {
+    frames: [Frame; 128] = [Frame {}; 128]
+    count: u64 = 0
+    sensors: [Sensor; 2] = [Sensor {}; 2]
+    samples: u64 = 0
+}
+
+struct Parcel {
+    op: u32
+    benchmark: bool
+    run: Run = Run {}
+    exact: bool = true
+    block: Block = Block {}
+}
+
+struct Journal {
+    writing: bool = false
+    failed: bool = false
+    benchmark: bool = false
+    flushed: u64 = 0
+    block: Block = Block {}
+}
+
+fn journal_begin(mut j: Journal, disk: std.sync.Channel<Parcel>, run: Run) {
+    j = Journal { benchmark: run.benchmark, flushed: run.origin_us }
+    let first = Run { game: run.game.clone(), started: run.started, origin_us: run.origin_us,
+        width: run.width, height: run.height, benchmark: run.benchmark }
+    j.writing = disk.len() < DISK_CAP - 4 && disk.try_send(Parcel { op: WRITE_OPEN, benchmark: run.benchmark, run: move first }).is_ok()
+    j.failed = !j.writing
+}
+
+fn journal_flush(mut j: Journal, disk: std.sync.Channel<Parcel>, at: u64) {
+    if !j.writing || (j.block.count == 0 && j.block.samples == 0) { return }
+    j.flushed = at
+    if disk.len() < DISK_CAP - 4 {
+        let batch = std.mem.replace(mut j.block, Block {})
+        if disk.try_send(Parcel { op: WRITE_DATA, benchmark: j.benchmark, block: move batch }).is_ok() { return }
+    }
+    j.failed = true
+    j.writing = false
+    let _ = disk.try_send(Parcel { op: WRITE_CANCEL, benchmark: j.benchmark })
+}
+
+fn journal_frame(mut j: Journal, disk: std.sync.Channel<Parcel>, f: Frame, at: u64) {
+    if !j.writing { return }
+    j.block.frames[j.block.count] = f
+    j.block.count += 1
+    if j.block.count == 128 { journal_flush(mut j, disk, at) }
+}
+
+fn journal_sensor(mut j: Journal, disk: std.sync.Channel<Parcel>, s: Sensor, at: u64) {
+    if !j.writing { return }
+    j.block.sensors[j.block.samples] = s
+    j.block.samples += 1
+    if j.block.samples == 2 { journal_flush(mut j, disk, at) }
+}
+
+fn journal_finish(mut j: Journal, disk: std.sync.Channel<Parcel>, move run: Run, exact: bool) {
+    if !j.writing { return }
+    journal_flush(mut j, disk, run.origin_us + run.duration_us)
+    if !j.writing { return }
+    j.writing = false
+    if !disk.try_send(Parcel { op: WRITE_FINISH, benchmark: j.benchmark, run: move run, exact }).is_ok() { j.failed = true }
+}
+
+@derive(Copy)
+struct Ledger {
+    session: i64 = 0
+    bench: i64 = 0
+    parent: i64 = 0
+}
+
+priv fn ledger_set(mut rows: Ledger, benchmark: bool, id: i64) {
+    if benchmark { rows.bench = id } else { rows.session = id }
+}
+
+priv fn seal_partial(db: Db, id: i64) -> bool needs { Sql } {
+    sql_change(db, c"UPDATE runs SET interrupted=1,finished=1 WHERE id=? AND finished=0", id)
+}
+
+fn ledger_write(db: Db, mut rows: Ledger, mut message: Parcel) -> Signal needs { Sql } {
+    let bench = message.benchmark
+    let id = if bench { rows.bench } else { rows.session }
+    let quiet = Signal { kind: 0 }
+    if message.op == WRITE_OPEN {
+        if id > 0 { let _ = seal_partial(db, id) }
+        if bench { rows.parent = rows.session; message.run.parent = rows.parent }
+        let new_id = db_start(db, message.run)
+        ledger_set(mut rows, bench, new_id)
+        if new_id > 0 { return quiet }
+    } else if id == 0 {
+        return quiet
+    } else if message.op == WRITE_DATA {
+        if db_append(db, id, message.block.frames[..message.block.count], message.block.sensors[..message.block.samples]) { return quiet }
+    } else if message.op == WRITE_CANCEL {
+        ledger_set(mut rows, bench, 0)
+        if seal_partial(db, id) { return quiet }
+    } else if message.op == WRITE_FINISH {
+        message.run.id = id
+        if bench { message.run.parent = rows.parent }
+        if message.run.stats.count == 0 && (bench || message.run.stats.gaps == 0) {
+            if db_delete(db, id) { ledger_set(mut rows, bench, 0); return quiet }
+        } else {
+            if !message.exact {
+                let replay = report_exact(db, message.run)
+                if replay.count != message.run.stats.count {
+                    let _ = seal_partial(db, id)
+                    ledger_set(mut rows, bench, 0)
+                    return Signal { kind: NOT_SAVED, detail: "Timeline incomplete. Exact statistics could not be recovered." }
+                }
+                message.run.stats = replay
+            }
+            if db_finish(db, message.run) {
+                ledger_set(mut rows, bench, 0)
+                return Signal { kind: if bench { BENCH_SAVED } else { SESSION_SAVED }, id, interrupted: message.run.interrupted }
+            }
+        }
+    }
+    let error = db_error(db)
+    if id > 0 { let _ = seal_partial(db, id) }
+    ledger_set(mut rows, bench, 0)
+    Signal { kind: NOT_SAVED, detail: move error, code: if bench { 1u32 } else { 0u32 } }
+}
+
+fn writer_loop(path: str, hwnd: u64, disk: std.sync.Channel<Parcel>, events: std.sync.Channel<Signal>) needs { Sql, TimerHost } {
+    let rows = Ledger {}
+    let db = Db {}
+    let _ = TimerHost.priority(-2, -1)
+    defer { let _ = TimerHost.priority(-2, 0) }
+    while true {
+        let message = try { disk.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if !db.ok && message.op == WRITE_OPEN { db = db_open(path) }
+        let signal = ledger_write(db, mut rows, mut message)
+        if signal.kind != 0 { announce(events, hwnd, move signal) }
+        if db.ok && rows.bench == 0 && rows.session == 0 { db_close(std.mem.replace(mut db, Db {})) }
+    }
+    if rows.session != 0 { let _ = seal_partial(db, rows.session) }
+    if rows.bench != 0 { let _ = seal_partial(db, rows.bench) }
+    db_close(move db)
+}

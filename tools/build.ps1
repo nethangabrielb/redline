@@ -3,7 +3,7 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string] $Config = 'Release',
-    [string] $Version = '1.0.2',
+    [string] $Version = '1.0.3',
     [switch] $SkipPresentMon,
     [switch] $Test,
     [switch] $Package

@@ -136,6 +136,7 @@ Measured across 20 trials using Redline's open-source D3D11 validation workload 
 - Launch `Redline.exe` from the Start menu, Desktop shortcut, or `%LOCALAPPDATA%\Programs\Redline\Redline.exe`.
 - Leave Redline running and open a game. It is detected automatically and the overlay appears; `Alt+F` hides it, and Redline remembers that choice.
 - If an app is picked up by mistake, click **Not a Game** and it stays ignored. Undo this in **Settings**.
+- Redline checks GitHub once a day for a newer version and shows a notice; it never installs anything itself. Turn this off in **Settings**.
 - `--tray` — Start quietly in the system tray without loading D3D12 or opening the dashboard.
 - `--report <id>` / `--open-report <id>` — Open a saved session or benchmark directly (activating the existing single instance if running).
 - `--db <path>` (or `REDLINE_DB` env var) — Use a custom SQLite database path instead of `%LOCALAPPDATA%\Redline\redline.sqlite`.
@@ -183,10 +184,11 @@ Redline/
 │   ├── layer.blood                # Non-activating click-through Win32 layered overlay + DPI
 │   ├── config.blood & format.blood# Profile inheritance, 5 presets, telemetry formatting
 │   ├── desktop.blood, charts.blood, ui.blood, ui_tools.blood # Native D3D12 8-screen UI
-│   └── *_tests.blood              # 56 native unit, SQLite, concurrency & D3D12 render tests
+│   └── *_tests.blood              # 57 native unit, SQLite, concurrency & D3D12 render tests
 ├── native/
 │   ├── present.cpp & present.h    # Narrow C ABI wrapper over PresentMon v2.6.1 PresentData
 │   ├── access.c                   # One-time FPS permission (UAC) and elevated hand-over
+│   ├── update.c                   # Optional once-a-day check for a newer release
 │   ├── sensors.c                  # Narrow C adapter for NVML/ADLX/IGCL/DXGI/PDH
 │   └── build-present.ps1          # Compiles static /MT build/lib/redline_present.lib
 ├── tools/
@@ -231,7 +233,7 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 .\tools\build.ps1 -Config Release
 
 # 3. Full Release build + notices + MSI + portable ZIP + SHA256SUMS -> dist\
-.\tools\build.ps1 -Config Release -Version 1.0.2 -Package
+.\tools\build.ps1 -Config Release -Version 1.0.3 -Package
 ```
 
 *(If MSVC Build Tools live outside default `Program Files` paths and are not indexed by `vswhere.exe`, set `$env:VCVARS64` or `$env:VS_BUILD_TOOLS` before running `.\tools\build.ps1`.)*

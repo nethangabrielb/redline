@@ -426,3 +426,45 @@ test "the elevated relaunch argument is recognised without swallowing others" {
     assert a.grant && a.tray_only
     assert !parse_args_from(["--tray"]).grant
 }
+
+test "update notices appear once, can be skipped, and return for a newer release" {
+    provide { Sql, Shell, GameHost, LayerHost, TimerHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let v102 = (1u64 << 40) | 2
+        let v110 = (1u64 << 40) | (1u64 << 20)
+        assert version_text(v102) == "1.0.2" && version_text(v110) == "1.1.0" && v110 > v102
+        let c = Controller { db: db_open(":memory:") }
+        assert c.db.ok
+        ctrl_update_load(mut c, v102)
+        assert c.desk.updates && !update_ready(c.desk) && c.update_due == 0
+        ctrl_update_result(mut c, v102, 1000)
+        assert !update_ready(c.desk) && c.update_due == 1000 + UPDATE_EVERY && c.desk.toast == ""
+        ctrl_update_result(mut c, 1, 2000) // offline: keep quiet and retry in an hour
+        assert c.desk.latest == v102 && c.update_due == 2000 + UPDATE_RETRY && c.desk.toast == ""
+        ctrl_update_result(mut c, v102 + 1, 3000)
+        assert update_ready(c.desk)
+
+        let tray = Tray {}
+        let commands = std.sync.Channel.new<Control>(8)
+        let requests = std.sync.Channel.new<ProbeRequest>(8)
+        ctrl_apply_intent(mut c, intent(HIDE_UPDATE), mut tray, commands, requests)
+        assert !update_ready(c.desk)
+        ctrl_apply_intent(mut c, intent(UPDATE_CHECKS), mut tray, commands, requests)
+        assert !c.desk.updates
+
+        // Choices survive a restart, a newer release shows again
+        c.desk.latest = 0
+        c.desk.hidden_update = 0
+        ctrl_update_load(mut c, v102)
+        assert !c.desk.updates && c.desk.latest == v102 + 1 && !update_ready(c.desk)
+        ctrl_update_result(mut c, v110, 4000)
+        assert update_ready(c.desk)
+        ctrl_update_load(mut c, v110) // after installing it, the notice is gone
+        assert !update_ready(c.desk)
+        // An unknown own version never claims an update
+        c.desk.version = 0
+        assert !update_ready(c.desk)
+        db_close(move c.db)
+        let _ = std.sync.Channel.into_vec<Control>(move commands)
+        let _ = std.sync.Channel.into_vec<ProbeRequest>(move requests)
+    }
+}

@@ -380,6 +380,17 @@ priv fn draw_options(d: Desk, mut v: ui.View<Intent>) {
             }
             v.button_styled("auto_tog", if p.startup { "Enabled" } else { "Disabled" }, st_btn(mut v, false, p.startup), intent(AUTOSTART))
         }
+
+        v.row("upd_row", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("l", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("t", "Check for Updates", st_label(mut v, 12.5, col_ink(), ui.FACE_MEDIUM))
+                v.text("s", "Asks GitHub once a day which version is newest. Sends nothing about you and never installs by itself.", st_label(mut v, 11.0, col_muted(), ui.FACE_REGULAR))
+            }
+            v.row("ub", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("upd_now", if d.checking { "Checking..." } else { "Check Now" }, st_btn(mut v, false, false), intent(CHECK_UPDATE))
+                v.button_styled("upd_tog", if d.updates { "Enabled" } else { "Disabled" }, st_btn(mut v, false, d.updates), intent(UPDATE_CHECKS))
+            }
+        }
     }
 
     // Storage & Manual Game

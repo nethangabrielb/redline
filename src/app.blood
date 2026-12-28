@@ -29,6 +29,9 @@ struct Controller {
     cap_h: u32 = 0
     layer_warned: bool = false
     hunch: Hunch = Hunch {}
+    update_due: i64 = 0
+    update_asked: bool = false
+    update_told: u64 = 0
 }
 
 priv fn active_has_graph(style: Profile) -> bool {
@@ -246,6 +249,69 @@ fn ctrl_unignore(mut c: Controller, name: str) needs { Sql } {
     for i in 0u64..c.desk.ignored.len() { if c.desk.ignored[i] != name { kept.push(c.desk.ignored[i].clone()) } }
     c.desk.ignored = move kept
     if c.db.ok { let _ = db_put(c.db, "ignored_games", ignored_save(c.desk)) }
+}
+
+const UPDATE_EVERY: i64 = 86400
+const UPDATE_RETRY: i64 = 3600
+
+priv fn stored_number(text: str) -> u64 {
+    let v = parse_i64_or(text, 0)
+    if v > 0 { v.to_u64() } else { 0u64 }
+}
+
+fn ctrl_update_load(mut c: Controller, version: u64) needs { Sql, TimerHost } {
+    c.desk.version = version
+    if !c.db.ok || version == 0 { return }
+    c.desk.updates = db_get(c.db, "update_checks") != "0"
+    c.desk.latest = stored_number(db_get(c.db, "update_latest"))
+    c.desk.hidden_update = stored_number(db_get(c.db, "update_hidden"))
+    c.update_told = stored_number(db_get(c.db, "update_told"))
+    c.update_due = parse_i64_or(db_get(c.db, "update_due"), 0)
+    // A clock that was once wrong must not postpone checks for years.
+    if c.update_due > epoch() + UPDATE_EVERY { c.update_due = 0 }
+}
+
+// result: 1 when the check failed, otherwise the latest packed version.
+fn ctrl_update_result(mut c: Controller, result: u64, now: i64) needs { Sql } {
+    let asked = c.update_asked
+    c.update_asked = false
+    c.desk.checking = false
+    c.ui_dirty = true
+    c.update_due = now + if result == 1 { UPDATE_RETRY } else { UPDATE_EVERY }
+    if c.db.ok { let _ = db_put(c.db, "update_due", "${c.update_due}") }
+    if result != 1 {
+        c.desk.latest = result
+        if asked { c.desk.hidden_update = 0 }
+        if c.db.ok { let _ = db_put(c.db, "update_latest", "$result") }
+    }
+    if asked {
+        c.desk.alert = result == 1
+        c.desk.toast = if result == 1 { "Could not reach GitHub to check for updates. Try again later." }
+            else if result > c.desk.version { "Redline ${version_text(result)} is available." }
+            else { "You have the latest version (${version_text(c.desk.version)})." }
+    }
+}
+
+// Checks and notices wait until no game is running.
+priv fn ctrl_update_tick(mut c: Controller, tray: Tray) needs { Sql, Shell, TimerHost } {
+    if c.desk.checking {
+        let result = Shell.update_poll()
+        if result != 0 { ctrl_update_result(mut c, result, epoch()) }
+        return
+    }
+    if c.desk.game.pid != 0 || !c.desk.updates { return }
+    if epoch() >= c.update_due {
+        c.desk.checking = Shell.update_start() != 0
+        c.ui_dirty = true
+        if !c.desk.checking { c.update_due = epoch() + UPDATE_RETRY }
+        return
+    }
+    if update_ready(c.desk) && c.update_told != c.desk.latest {
+        c.update_told = c.desk.latest
+        if c.db.ok { let _ = db_put(c.db, "update_told", "${c.desk.latest}") }
+        // The open dashboard already shows the banner.
+        if !c.dash_open { tray_notice(tray, "Redline ${version_text(c.desk.latest)} is available. Click to open Redline and get it.") }
+    }
 }
 
 // Last capture outcome, kept locally so a blank FPS can be explained later.
@@ -592,6 +658,25 @@ priv fn ctrl_apply_intent(mut c: Controller, m: Intent, mut tray: Tray,
                 c.desk.toast = "$name will be ignored from now on. Undo this in Settings."
                 c.desk.alert = false
             }
+        },
+        GET_UPDATE => {
+            let opened = Shell.update_open() != 0
+            c.desk.alert = !opened
+            c.desk.toast = if opened { "Opened the download page in your browser." } else { "Could not open your browser. Visit github.com/nethangabrielb/redline/releases" }
+        },
+        HIDE_UPDATE => {
+            c.desk.hidden_update = c.desk.latest
+            if c.db.ok { let _ = db_put(c.db, "update_hidden", "${c.desk.latest}") }
+        },
+        CHECK_UPDATE => {
+            if !c.desk.checking {
+                c.desk.checking = Shell.update_start() != 0
+                c.update_asked = c.desk.checking
+            }
+        },
+        UPDATE_CHECKS => {
+            c.desk.updates = !c.desk.updates
+            if c.db.ok { let _ = db_put(c.db, "update_checks", if c.desk.updates { "1" } else { "0" }) }
         },
         RESET_IGNORED => {
             c.desk.ignored = []

@@ -282,7 +282,7 @@ priv fn draw_rail(d: Desk, mut v: ui.View<Intent>) {
                 let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 5.0 })
                 v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 } })
                 v.text("name", "REDLINE", brand_st)
-                v.text("v", "1.0", ver_st)
+                v.text("v", if d.version != 0 { version_text(d.version) } else { "" }, ver_st)
             }
             v.col("nav", ui.Box { gap: 3.0 }) { mut v =>
                 for p in 0u32..8 {
@@ -326,6 +326,19 @@ priv fn draw_rail(d: Desk, mut v: ui.View<Intent>) {
 }
 
 priv fn draw_banners(d: Desk, mut v: ui.View<Intent>) {
+    if update_ready(d) {
+        let st = v.style(ui.Style { bg: .Some(col_panel()), border_w: 1.0, border: .Some(col_red_border()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
+        v.row("b_update", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.col("m", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("h", "Redline ${version_text(d.latest)} is available", st_label(mut v, 12.5, col_ink(), ui.FACE_SEMIBOLD))
+                v.text("p", "You have ${version_text(d.version)}. Get Update opens the download page. Quit Redline before installing.", st_label(mut v, 11.5, col_sub(), ui.FACE_REGULAR))
+            }
+            v.row("a", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("later", "Skip This Version", st_btn(mut v, false, false), intent(HIDE_UPDATE))
+                v.button_styled("get", "Get Update", st_btn(mut v, true, false), intent(GET_UPDATE))
+            }
+        }
+    }
     if needs_access(d) {
         let st = v.style(ui.Style { bg: .Some(col_warn_soft()), border_w: 1.0, border: .Some(col_warn()), radius: 5.0, pad: ui.Insets.xy(12.0, 9.0) })
         v.row("b_access", ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>

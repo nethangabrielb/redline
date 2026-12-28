@@ -178,6 +178,7 @@ priv fn run_app(launch: LaunchArgs) -> u8
             else { "FPS works now, but Windows could not save the permission (error $granted)." }
     }
     c.db = move db
+    ctrl_update_load(mut c, Shell.update_current())
 
     let key_err = tray_keys(mut tray, c.desk.prefs)
     c.desk.bindings = tray.bindings
@@ -254,6 +255,7 @@ priv fn run_app(launch: LaunchArgs) -> u8
                 c.last_game_check = now
                 ctrl_check_game(mut c, commands, requests)
             }
+            ctrl_update_tick(mut c, tray)
             ctrl_drain_signals(mut c, tray, events, requests)
             ctrl_drain_data(mut c, snapshots, reports, now)
             ctrl_paint_overlay(mut c, tray, now)

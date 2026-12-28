@@ -77,6 +77,10 @@ const QUIT_APP: u32 = 94
 const ENABLE_FPS: u32 = 95
 const NOT_A_GAME: u32 = 96
 const RESET_IGNORED: u32 = 97
+const GET_UPDATE: u32 = 98
+const HIDE_UPDATE: u32 = 99
+const CHECK_UPDATE: u32 = 100
+const UPDATE_CHECKS: u32 = 101
 
 @derive(Copy)
 struct Intent {
@@ -120,6 +124,11 @@ struct Desk {
     manual_name: str = ""
     ignored: Vec<str> = []
     access: u32 = 0 // 0 allowed, 1 needs permission, 2 allowed after sign-in
+    version: u64 = 0 // packed major, minor, patch of this program
+    latest: u64 = 0 // newest published version seen, 0 if unknown
+    hidden_update: u64 = 0
+    updates: bool = false // checks allowed
+    checking: bool = false
     focused: bool = false
     visible: bool = false
     recording: bool = false
@@ -176,6 +185,10 @@ fn ignored_load(text: str) -> Vec<str> {
     for i in 0u64..parts.len() { if parts[i].len > 0 && out.len() < 64 { out.push(parts[i].clone()) } }
     move out
 }
+
+fn version_text(v: u64) -> str { "${v >> 40}.${(v >> 20) & 0xfffff}.${v & 0xfffff}" }
+
+fn update_ready(d: Desk) -> bool { d.version != 0 && d.latest > d.version && d.latest != d.hidden_update }
 
 fn needs_access(d: Desk) -> bool { d.access != 0 || d.denied == 5 }
 

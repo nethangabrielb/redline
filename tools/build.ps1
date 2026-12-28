@@ -127,8 +127,37 @@ try {
         Write-Host '[Redline] Staging third-party notices...'
         & (Join-Path $root 'tools\licenses.ps1')
         Write-Host "[Redline] Building Windows Installer MSI (v$Version)..."
-        $msi = & (Join-Path $root 'tools\installer.ps1') -Version $Version
-        Write-Host "[Redline] Packaged MSI: $msi"
+        & (Join-Path $root 'tools\installer.ps1') -Version $Version | Out-Null
+        $msi = Join-Path $root "dist\Redline-$Version-x64.msi"
+        if (!(Test-Path -LiteralPath $msi)) { throw "Expected MSI not found: $msi" }
+        Write-Host "[Redline] Packaged MSI: $msi ($((Get-Item -LiteralPath $msi).Length) bytes)"
+
+        $stage = Join-Path $root 'build\portable-stage'
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        Copy-Item -LiteralPath $out -Destination (Join-Path $stage 'Redline.exe') -Force
+        foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+            $docPath = Join-Path $root $doc
+            if (Test-Path -LiteralPath $docPath) {
+                Copy-Item -LiteralPath $docPath -Destination (Join-Path $stage $doc) -Force
+            }
+        }
+        Copy-Item -LiteralPath (Join-Path $root 'dist\LICENSES') -Destination (Join-Path $stage 'LICENSES') -Recurse -Force
+
+        $zip = Join-Path $root "dist\Redline-$Version-x64-portable.zip"
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal -Force
+        Remove-Item -LiteralPath $stage -Recurse -Force
+        Write-Host "[Redline] Packaged Portable ZIP: $zip ($((Get-Item -LiteralPath $zip).Length) bytes)"
+
+        $sumsPath = Join-Path $root 'dist\SHA256SUMS.txt'
+        $sumLines = foreach ($artifact in @($msi, $zip, $out)) {
+            $item = Get-Item -LiteralPath $artifact
+            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($item.Name)"
+        }
+        [IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+        Write-Host "[Redline] Wrote checksums: $sumsPath"
     }
 } finally {
     Pop-Location

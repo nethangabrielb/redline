@@ -223,7 +223,7 @@ Run from 64-bit Windows PowerShell 5.1 at the repository root:
 # 2. Release build + PE metadata & inbox-DLL import audit -> dist\Redline.exe
 .\tools\build.ps1 -Config Release
 
-# 3. Full Release build + third-party notices + per-user MSI -> dist\Redline-1.0.0-x64.msi
+# 3. Full Release build + notices + MSI + portable ZIP + SHA256SUMS -> dist\
 .\tools\build.ps1 -Config Release -Version 1.0.0 -Package
 ```
 

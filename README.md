@@ -2,6 +2,8 @@
 
 # Redline
 
+[![BloodPkg](https://bloodpkg.org/badge/nethangabrielb/redline.svg)](https://bloodpkg.org/pkg/nethangabrielb/redline/)
+
 **Ultra-lightweight, zero-injection Windows 11 x64 gaming performance monitor written in [Blood](https://github.com/anomalyco/blood).**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D6?style=flat-square)](SPEC.md)
